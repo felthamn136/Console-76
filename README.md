@@ -6,9 +6,10 @@ or host-timing dependencies.
 
 ## Current status: Milestones 0 and 1
 
-Core bring-up is **not yet complete**: sync output generation and its transition
-tests are blocked pending approved horizontal sync edge positions, polarity,
-and initial level. Vertical-sync details also require hardware verification.
+Milestone 0 core bring-up and Milestone 1 video generation have been reviewed,
+but are **not yet fully validated against hardware**. Sync generation and its
+transition tests remain blocked pending approved timing and polarity details.
+Milestone 2 has not been started.
 
 Implemented so far:
 
@@ -71,6 +72,14 @@ signals, but their physical pin drives remain unavailable pending polarity
 verification. Missing score glyphs remain unavailable unless another known
 score or field contribution makes the shared output active.
 
+The approved nominal digital dimensions are ball 2 clocks by 5 lines, small
+bat 1 by 14, large bat 1 by 28, target 5 by 14, and field element 1 by 2.
+Score elements are approximately 10 clocks wide; the score region is 30
+lines high for the 625-line variant and 20 for the 525-line variant. These
+are digital translations of approximate nominal dimensions, not independently
+verified hardware measurements. Field fixtures accept arbitrary provisional
+rectangles and do not establish a hardware-verified field layout.
+
 ## Diagnostic frame export
 
 From `ay3-emulator`, for example:
@@ -132,13 +141,25 @@ cargo check --workspace
 cargo test --workspace
 ```
 
-The Milestone 0 review ran these commands and `cargo build --workspace`
-successfully. Timing tests cover
-both variants and 1,000 frames per variant without simulated drift.
+The Milestone 1 review ran the three commands above successfully: **69 tests
+passed, 0 failed, and no compiler warnings were reported**. This includes all
+existing Milestone 0 tests and the provisional golden-frame tests. Timing tests
+cover both variants and 1,000 frames per variant without simulated drift. The
+viewer buffer is also compared pixel-for-pixel with the decoded headless PNG
+for the same fixture; this is not a GPU screenshot comparison.
 
 ## Next steps
 
-Obtain the approved sync timing details, implement the confirmed sync waveform,
-and test and trace its transitions before considering Milestone 0 complete.
-Gameplay, hardware-accurate video rendering, audio output, analogue paddle simulation and the
-AY-3-8515 are not implemented.
+1. Obtain approved evidence for sync edges, initial level and polarity, then
+   implement and test the confirmed waveform and output transition tracing.
+2. Verify video output polarity, field and object positions, and score glyph
+   geometry before treating the logical signals as hardware-accurate pin
+   outputs or reference screens.
+3. Add missing `TODO(HARDWARE-VERIFY)` markers for the documented unverified
+   clock ordering and unspecified clock frequencies, and resolve them when
+   evidence is available.
+4. Define Milestone 2 gameplay scope against verified hardware behavior after
+   these foundational gaps are addressed.
+
+Gameplay, hardware-accurate video rendering, audio output, analogue paddle
+simulation and the AY-3-8515 are not implemented.
