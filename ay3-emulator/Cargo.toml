@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/ay3-core", "crates/ay3-desktop", "tools/frame-export"]
+resolver = "2"

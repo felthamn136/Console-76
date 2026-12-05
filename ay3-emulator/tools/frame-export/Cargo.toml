@@ -1,0 +1,8 @@
+[package]
+name = "frame-export"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ay3-core = { path = "../../crates/ay3-core" }
+png = "0.17"

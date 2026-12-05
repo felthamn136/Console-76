@@ -1,0 +1,12 @@
+[package]
+name = "ay3-desktop"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ay3-core = { path = "../ay3-core" }
+frame-export = { path = "../../tools/frame-export" }
+macroquad = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+png = "0.17"
