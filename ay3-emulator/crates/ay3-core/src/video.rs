@@ -192,6 +192,19 @@ impl VideoGenerators {
         }
     }
 
+    pub(crate) fn clear_game_player(&mut self, side: PlayerSide) {
+        match side {
+            PlayerSide::Left => {
+                self.left_bat = None;
+                self.left_player.set_active(false);
+            }
+            PlayerSide::Right => {
+                self.right_bat = None;
+                self.right_player.set_active(false);
+            }
+        }
+    }
+
     pub(crate) fn set_provisional_ball(&mut self, ball: BallGenerator, raster: RasterPosition) {
         let active = ball.output(raster);
         self.ball_geometry = Some(ball);

@@ -1,4 +1,4 @@
-//! Tennis geometry shared with the provisional field and player generators.
+//! Provisional game geometry shared with field and player generators.
 //!
 //! TODO(GEOMETRY-VERIFY): Boundary, bat, scoring-plane and playable-area
 //! positions and their relationships have not been verified against hardware.
@@ -9,6 +9,113 @@ use crate::video::field::FieldGenerator;
 use crate::video::geometry::{RasterRect, BALL_SIZE, LARGE_BAT_SIZE};
 use crate::video::player::{BatSize, PlayerGenerator, PlayerSide};
 use core::fmt;
+
+/// Caller-supplied three-sided court for Practice and Squash.
+///
+/// TODO(GEOMETRY-VERIFY): Wall and boundary positions and dimensions are
+/// fixtures, not confirmed hardware geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProvisionalSquashCourtGeometry {
+    pub left_wall: RasterRect,
+    pub top_boundary: RasterRect,
+    pub bottom_boundary: RasterRect,
+}
+
+/// A provisional court and the field generator using the same rectangles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SquashCourtGeometry {
+    variant: ChipVariant,
+    field: FieldGenerator,
+}
+
+/// Invalid provisional court geometry or a chip variant mismatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidSquashCourtGeometry {
+    OutOfRaster,
+    Boundaries,
+    LeftWall,
+    VariantMismatch,
+}
+
+impl fmt::Display for InvalidSquashCourtGeometry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = match self {
+            Self::OutOfRaster => "court rectangles must be nonempty and within the raster",
+            Self::Boundaries => "top and bottom boundaries must be vertically ordered",
+            Self::LeftWall => "left wall must connect the left ends of both boundaries",
+            Self::VariantMismatch => "geometry variant does not match the chip",
+        };
+        write!(f, "invalid Squash court geometry: {reason}")
+    }
+}
+
+impl std::error::Error for InvalidSquashCourtGeometry {}
+
+impl SquashCourtGeometry {
+    /// Validates a connected fixture without asserting its positions match hardware.
+    pub fn new_provisional(
+        variant: ChipVariant,
+        fixture: ProvisionalSquashCourtGeometry,
+    ) -> Result<Self, InvalidSquashCourtGeometry> {
+        let wall = fixture.left_wall;
+        let top = fixture.top_boundary;
+        let bottom = fixture.bottom_boundary;
+        let in_raster = |rect: RasterRect| {
+            rect.width_clocks > 0
+                && rect.height_lines > 0
+                && u32::from(rect.left) + u32::from(rect.width_clocks) <= variant.clocks_per_line()
+                && u32::from(rect.top) + u32::from(rect.height_lines) <= variant.lines_per_frame()
+        };
+        if ![wall, top, bottom].into_iter().all(in_raster) {
+            return Err(InvalidSquashCourtGeometry::OutOfRaster);
+        }
+        let top_end = u32::from(top.top) + u32::from(top.height_lines);
+        if top_end >= u32::from(bottom.top) {
+            return Err(InvalidSquashCourtGeometry::Boundaries);
+        }
+        let wall_right = u32::from(wall.left) + u32::from(wall.width_clocks);
+        let wall_bottom = u32::from(wall.top) + u32::from(wall.height_lines);
+        if u32::from(wall.top) > top_end
+            || wall_bottom < u32::from(bottom.top)
+            || [top, bottom]
+                .iter()
+                .any(|boundary| wall.left > boundary.left || wall_right < u32::from(boundary.left))
+            || (u32::from(wall.top) == top_end && wall_right == u32::from(top.left))
+            || (wall_bottom == u32::from(bottom.top) && wall_right == u32::from(bottom.left))
+        {
+            return Err(InvalidSquashCourtGeometry::LeftWall);
+        }
+        Ok(Self {
+            variant,
+            field: FieldGenerator::new_provisional(vec![wall, top, bottom]),
+        })
+    }
+
+    /// Returns the raster variant used to validate the fixture.
+    pub const fn variant(&self) -> ChipVariant {
+        self.variant
+    }
+
+    /// Returns the field generator built from the court's three rectangles.
+    pub const fn field(&self) -> &FieldGenerator {
+        &self.field
+    }
+
+    /// Returns the provisional left wall.
+    pub fn left_wall(&self) -> RasterRect {
+        self.field.elements()[0]
+    }
+
+    /// Returns the provisional top boundary.
+    pub fn top_boundary(&self) -> RasterRect {
+        self.field.elements()[1]
+    }
+
+    /// Returns the provisional bottom boundary.
+    pub fn bottom_boundary(&self) -> RasterRect {
+        self.field.elements()[2]
+    }
+}
 
 /// Caller-supplied fixture geometry; none of these positions is hardware-verified.
 #[derive(Debug, Clone, PartialEq, Eq)]

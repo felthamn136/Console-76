@@ -4,8 +4,12 @@ mod tennis_scenarios;
 mod tennis_script;
 
 use ay3_core::config::ChipVariant;
+use ay3_core::game::ball::BatSection;
+use ay3_core::game::{BallContact, Contact, GameEvent, GameObservation, ResolvedGameSelection};
 use ay3_core::pins::{DigitalInputPin, PinDrive, PinFunction, PinLevel};
-use ay3_core::trace::TraceEvent;
+use ay3_core::trace::{GameTraceEvent, TraceEvent};
+use ay3_core::video::player::PlayerSide;
+use ay3_core::video::score::ScoreValue;
 use tennis_script::{run, ExpectedState, ScriptedExpectation, ScriptedInputEvent, TestInputAction};
 
 #[test]
@@ -119,6 +123,14 @@ fn same_clock_events_run_in_order_before_expectations_and_clock_step() {
                 master_clock: 0,
                 horizontal_position: 0,
                 vertical_position: 0,
+                pin: PinFunction::DigitalInput(DigitalInputPin::Tennis),
+                previous_state: PinLevel::High,
+                new_state: PinLevel::Low,
+            },
+            TraceEvent {
+                master_clock: 0,
+                horizontal_position: 0,
+                vertical_position: 0,
                 pin: PinFunction::DigitalInput(DigitalInputPin::BallSpeed),
                 previous_state: PinLevel::High,
                 new_state: PinLevel::Low,
@@ -146,6 +158,14 @@ fn trace_records_scripted_edges_at_the_requested_nonzero_clocks() {
     assert_eq!(
         chip.trace_sink().events(),
         &[
+            TraceEvent {
+                master_clock: 0,
+                horizontal_position: 0,
+                vertical_position: 0,
+                pin: PinFunction::DigitalInput(DigitalInputPin::Tennis),
+                previous_state: PinLevel::High,
+                new_state: PinLevel::Low,
+            },
             TraceEvent {
                 master_clock: 2,
                 horizontal_position: 2,
@@ -199,5 +219,116 @@ fn malformed_scripts_and_failed_expectations_report_context() {
         "actual (0, 0)",
     ] {
         assert!(error.contains(text), "missing {text:?} in {error:?}");
+    }
+}
+
+#[test]
+fn contacts_and_game_events_are_timestamped_and_expire_after_one_clock() {
+    let mut scenario = tennis_scenarios::scenarios()
+        .into_iter()
+        .find(|scenario| scenario.name == "tennis_left_bat_hit")
+        .unwrap();
+    scenario.expectations.push(ScriptedExpectation {
+        clock: 2,
+        states: vec![
+            ExpectedState::Contacts(vec![]),
+            ExpectedState::GameEvents(vec![]),
+        ],
+    });
+    scenario.end_clock = 2;
+    let chip = run(&scenario).unwrap();
+    let contact = Contact {
+        kind: BallContact::LeftBat,
+        bat_section: Some(BatSection::UpperInner),
+    };
+    let trace = |observation| GameTraceEvent {
+        master_clock: 1,
+        horizontal_position: 1,
+        vertical_position: 0,
+        game: ResolvedGameSelection::Tennis,
+        observation,
+    };
+    assert_eq!(
+        chip.trace_sink().game_events(),
+        &[
+            trace(GameObservation::Contact(contact)),
+            trace(GameObservation::Event(GameEvent::BatHit { contact })),
+        ]
+    );
+    assert!(chip.snapshot().game_observations.is_empty());
+}
+
+#[test]
+fn scoring_and_serve_are_traced_at_the_completed_clocks() {
+    let scenario = tennis_scenarios::scenarios()
+        .into_iter()
+        .find(|scenario| scenario.name == "tennis_automatic_serve")
+        .unwrap();
+    let chip = run(&scenario).unwrap();
+    let trace = |master_clock, observation| GameTraceEvent {
+        master_clock,
+        horizontal_position: u8::try_from(master_clock).unwrap(),
+        vertical_position: 0,
+        game: ResolvedGameSelection::Tennis,
+        observation: GameObservation::Event(observation),
+    };
+    assert_eq!(
+        chip.trace_sink().game_events(),
+        &[
+            trace(
+                1,
+                GameEvent::Score {
+                    scorer: PlayerSide::Left,
+                    score: ScoreValue::try_from(1).unwrap(),
+                },
+            ),
+            trace(
+                2,
+                GameEvent::ServeStarted {
+                    target: PlayerSide::Right,
+                },
+            ),
+        ]
+    );
+    assert_eq!(
+        chip.snapshot().game_observations,
+        vec![GameObservation::Event(GameEvent::ServeStarted {
+            target: PlayerSide::Right,
+        })]
+    );
+}
+
+#[test]
+fn contact_and_event_mismatches_include_full_script_context() {
+    let mut scenario = tennis_scenarios::scenarios()
+        .into_iter()
+        .find(|scenario| scenario.name == "tennis_left_bat_hit")
+        .unwrap();
+    let wrong = Contact {
+        kind: BallContact::RightBat,
+        bat_section: Some(BatSection::LowerOuter),
+    };
+    for expected in [
+        ExpectedState::Contacts(vec![wrong]),
+        ExpectedState::GameEvents(vec![GameEvent::BatHit { contact: wrong }]),
+    ] {
+        scenario.expectations = vec![ScriptedExpectation {
+            clock: 1,
+            states: vec![expected],
+        }];
+        let error = run(&scenario).unwrap_err();
+        for text in [
+            "scenario tennis_left_bat_hit",
+            "master clock 1",
+            "raster H=1 V=0",
+            "current game Tennis",
+            "game state Some(Tennis",
+            "expected ",
+            "actual ",
+            "RightBat",
+            "LeftBat",
+        ] {
+            assert!(error.contains(text), "missing {text:?} in {error:?}");
+        }
     }
 }

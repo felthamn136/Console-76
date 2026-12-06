@@ -1,7 +1,9 @@
 use ay3_core::chip::Ay38500;
 use ay3_core::config::ChipVariant;
+use ay3_core::game::ball::BatSection;
 use ay3_core::game::ball::{BallAngle, BallState, HorizontalDirection, VerticalDirection};
 use ay3_core::game::geometry::{ProvisionalTennisGeometry, TennisGeometry};
+use ay3_core::game::{BallContact, Contact, GameEvent, GameObservation};
 use ay3_core::paddle::NormalisedPaddle;
 use ay3_core::pins::{DigitalInputPin, PaddleInputPin, PinDrive};
 use ay3_core::timing::RasterPosition;
@@ -42,6 +44,7 @@ fn configured_chip(variant: ChipVariant, size: BatSize) -> Ay38500 {
     )
     .unwrap();
     let mut chip = Ay38500::new(variant);
+    chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
     chip.drive(
         DigitalInputPin::BatSize,
         match size {
@@ -285,6 +288,28 @@ fn simultaneous_bat_and_boundary_hits_reflect_both_axes() {
     assert_eq!(after.horizontal_direction(), HorizontalDirection::Right);
     assert_eq!(after.vertical_direction(), VerticalDirection::Down);
     assert_eq!(after.angle(), BallAngle::Degrees20);
+    let bat_contact = Contact {
+        kind: BallContact::LeftBat,
+        bat_section: Some(BatSection::UpperOuter),
+    };
+    let boundary_contact = Contact {
+        kind: BallContact::TopBoundary,
+        bat_section: None,
+    };
+    assert_eq!(
+        chip.game_observations(),
+        &[
+            GameObservation::Contact(bat_contact),
+            GameObservation::Event(GameEvent::BatHit {
+                contact: bat_contact
+            }),
+            GameObservation::Contact(boundary_contact),
+            GameObservation::Event(GameEvent::BoundaryReflection {
+                contact: boundary_contact,
+            }),
+        ]
+    );
+    assert_eq!(chip.snapshot().game_observations, chip.game_observations());
 }
 
 #[test]

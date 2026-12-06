@@ -1,10 +1,11 @@
-//! Tennis ball state in hardware raster coordinates.
+//! Shared ball state and game-specific contacts in hardware raster coordinates.
 
 use crate::config::ChipVariant;
-use crate::game::geometry::TennisGeometry;
+use crate::game::geometry::{SquashCourtGeometry, TennisGeometry};
+use crate::game::{BallContact, Contact, GameEvent, GameObservation};
 use crate::timing::RasterPosition;
 use crate::video::geometry::{RasterPoint, RasterRect, BALL_SIZE};
-use crate::video::player::PlayerSide;
+use crate::video::player::{PlayerGenerator, PlayerSide};
 use core::fmt;
 
 // TODO(HARDWARE-VERIFY): The visible width, divider and angular stepping are
@@ -38,8 +39,9 @@ pub enum BallAngle {
     Degrees40,
 }
 
+/// Provisional equal sections of a bat, ordered from top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BatSection {
+pub enum BatSection {
     UpperOuter,
     UpperInner,
     LowerInner,
@@ -205,36 +207,51 @@ impl BallState {
         four_angles: bool,
         geometry: Option<&TennisGeometry>,
         interactions: BallInteractions,
+        observations: &mut Vec<GameObservation>,
     ) -> Option<PlayerSide> {
-        self.movement_counter += if fast { 2 } else { 1 };
-        if self.movement_counter < SLOW_STEP_CLOCKS {
+        if !self.advance_movement(fast) {
             return None;
         }
-        self.movement_counter -= SLOW_STEP_CLOCKS;
         if let Some(missed_side) =
-            self.step_horizontal(variant, four_angles, geometry, interactions)
+            self.step_horizontal(variant, four_angles, geometry, interactions, observations)
         {
             return Some(missed_side);
         }
 
+        self.advance_vertical(
+            variant,
+            geometry.map(|court| (court.top_boundary(), court.bottom_boundary())),
+            observations,
+        );
+        None
+    }
+
+    fn advance_movement(&mut self, fast: bool) -> bool {
+        self.movement_counter += if fast { 2 } else { 1 };
+        if self.movement_counter < SLOW_STEP_CLOCKS {
+            return false;
+        }
+        self.movement_counter -= SLOW_STEP_CLOCKS;
+        true
+    }
+
+    fn advance_vertical(
+        &mut self,
+        variant: ChipVariant,
+        boundaries: Option<(RasterRect, RasterRect)>,
+        observations: &mut Vec<GameObservation>,
+    ) {
         self.vertical_phase += match self.angle {
             BallAngle::Degrees20 => 9,
             BallAngle::Degrees40 => 20,
         };
         if self.vertical_phase >= ANGLE_DENOMINATOR {
             self.vertical_phase -= ANGLE_DENOMINATOR;
-            self.step_vertical(variant, geometry);
+            self.step_vertical(variant, boundaries, observations);
         }
-        None
     }
 
-    fn step_horizontal(
-        &mut self,
-        variant: ChipVariant,
-        four_angles: bool,
-        geometry: Option<&TennisGeometry>,
-        interactions: BallInteractions,
-    ) -> Option<PlayerSide> {
+    fn advance_horizontal(&mut self, variant: ChipVariant) -> (u8, u8) {
         let previous = self.position.h_clock;
         let next = match self.horizontal_direction {
             HorizontalDirection::Left => previous.saturating_sub(1),
@@ -244,45 +261,94 @@ impl BallState {
             HorizontalDirection::Right => previous,
         };
         self.position.h_clock = next;
+        (previous, next)
+    }
+
+    /// Returns whether a right-moving ball missed the Practice bat.
+    pub(crate) fn clock_practice(
+        &mut self,
+        variant: ChipVariant,
+        fast: bool,
+        four_angles: bool,
+        court: &SquashCourtGeometry,
+        bat: PlayerGenerator,
+        interactions: BallInteractions,
+        observations: &mut Vec<GameObservation>,
+    ) -> bool {
+        if !self.advance_movement(fast) {
+            return false;
+        }
+        let (previous, next) = self.advance_horizontal(variant);
+        match self.horizontal_direction {
+            HorizontalDirection::Left => {
+                let wall = court.left_wall();
+                let face = u32::from(wall.left) + u32::from(wall.width_clocks);
+                let ball_top = u32::from(self.position.v_line);
+                let overlaps = ball_top < u32::from(wall.top) + u32::from(wall.height_lines)
+                    && ball_top + u32::from(BALL_SIZE.height_lines) > u32::from(wall.top);
+                if overlaps && u32::from(previous) >= face && u32::from(next) <= face {
+                    if u32::from(next) < face {
+                        self.position.h_clock = previous;
+                    }
+                    self.horizontal_direction = HorizontalDirection::Right;
+                    let contact = Contact {
+                        kind: BallContact::LeftWall,
+                        bat_section: None,
+                    };
+                    observations.push(GameObservation::Contact(contact));
+                    observations.push(GameObservation::Event(GameEvent::WallReflection {
+                        contact,
+                    }));
+                }
+            }
+            HorizontalDirection::Right => {
+                let bounds = bat.bounds();
+                if interactions.bat_hits
+                    && self.try_bat_hit(
+                        bounds,
+                        PlayerSide::Right,
+                        previous,
+                        next,
+                        four_angles,
+                        observations,
+                    )
+                {
+                    // The rebound is applied before the same tick's vertical step.
+                } else if interactions.scoring
+                    && u32::from(next) + u32::from(BALL_SIZE.width_clocks) >= u32::from(bounds.left)
+                {
+                    // TODO(HARDWARE-VERIFY): Practice's miss plane is not documented;
+                    // provisionally use the visible bat face.
+                    return true;
+                }
+            }
+        }
+        self.advance_vertical(
+            variant,
+            Some((court.top_boundary(), court.bottom_boundary())),
+            observations,
+        );
+        false
+    }
+
+    fn step_horizontal(
+        &mut self,
+        variant: ChipVariant,
+        four_angles: bool,
+        geometry: Option<&TennisGeometry>,
+        interactions: BallInteractions,
+        observations: &mut Vec<GameObservation>,
+    ) -> Option<PlayerSide> {
+        let (previous, next) = self.advance_horizontal(variant);
         if let Some(geometry) = geometry {
             let side = match self.horizontal_direction {
                 HorizontalDirection::Left => PlayerSide::Left,
                 HorizontalDirection::Right => PlayerSide::Right,
             };
             let bat = geometry.bat(side).bounds();
-            let ball_top = u32::from(self.position.v_line);
-            let bat_top = u32::from(bat.top);
-            let overlaps_vertically = ball_top < bat_top + u32::from(bat.height_lines)
-                && ball_top + u32::from(BALL_SIZE.height_lines) > bat_top;
-            // TODO(HARDWARE-VERIFY): Select the rebound from the pre-vertical
-            // rectangle before advancing the vertical phase on this tick.
-            let (reached_face, next_penetrates) = match self.horizontal_direction {
-                HorizontalDirection::Left => {
-                    let face = u32::from(bat.left) + u32::from(bat.width_clocks);
-                    (
-                        u32::from(previous) >= face && u32::from(next) <= face,
-                        u32::from(next) < face,
-                    )
-                }
-                HorizontalDirection::Right => {
-                    let face = u32::from(bat.left);
-                    (
-                        u32::from(previous) + u32::from(BALL_SIZE.width_clocks) <= face
-                            && u32::from(next) + u32::from(BALL_SIZE.width_clocks) >= face,
-                        u32::from(next) + u32::from(BALL_SIZE.width_clocks) > face,
-                    )
-                }
-            };
-            if interactions.bat_hits && overlaps_vertically && reached_face {
-                if next_penetrates {
-                    self.position.h_clock = previous;
-                }
-                self.horizontal_direction = match self.horizontal_direction {
-                    HorizontalDirection::Left => HorizontalDirection::Right,
-                    HorizontalDirection::Right => HorizontalDirection::Left,
-                };
-                (self.vertical_direction, self.angle) =
-                    BatSection::at_ball(bat, self.position.v_line).rebound(four_angles);
+            if interactions.bat_hits
+                && self.try_bat_hit(bat, side, previous, next, four_angles, observations)
+            {
                 return None;
             }
 
@@ -300,7 +366,67 @@ impl BallState {
         None
     }
 
-    fn step_vertical(&mut self, variant: ChipVariant, geometry: Option<&TennisGeometry>) {
+    fn try_bat_hit(
+        &mut self,
+        bat: RasterRect,
+        side: PlayerSide,
+        previous: u8,
+        next: u8,
+        four_angles: bool,
+        observations: &mut Vec<GameObservation>,
+    ) -> bool {
+        let ball_top = u32::from(self.position.v_line);
+        let bat_top = u32::from(bat.top);
+        let overlaps_vertically = ball_top < bat_top + u32::from(bat.height_lines)
+            && ball_top + u32::from(BALL_SIZE.height_lines) > bat_top;
+        // TODO(HARDWARE-VERIFY): Rebound uses the pre-vertical-step rectangle.
+        let (reached_face, next_penetrates) = match self.horizontal_direction {
+            HorizontalDirection::Left => {
+                let face = u32::from(bat.left) + u32::from(bat.width_clocks);
+                (
+                    u32::from(previous) >= face && u32::from(next) <= face,
+                    u32::from(next) < face,
+                )
+            }
+            HorizontalDirection::Right => {
+                let face = u32::from(bat.left);
+                (
+                    u32::from(previous) + u32::from(BALL_SIZE.width_clocks) <= face
+                        && u32::from(next) + u32::from(BALL_SIZE.width_clocks) >= face,
+                    u32::from(next) + u32::from(BALL_SIZE.width_clocks) > face,
+                )
+            }
+        };
+        if !overlaps_vertically || !reached_face {
+            return false;
+        }
+        if next_penetrates {
+            self.position.h_clock = previous;
+        }
+        self.horizontal_direction = match self.horizontal_direction {
+            HorizontalDirection::Left => HorizontalDirection::Right,
+            HorizontalDirection::Right => HorizontalDirection::Left,
+        };
+        let section = BatSection::at_ball(bat, self.position.v_line);
+        (self.vertical_direction, self.angle) = section.rebound(four_angles);
+        let contact = Contact {
+            kind: match side {
+                PlayerSide::Left => BallContact::LeftBat,
+                PlayerSide::Right => BallContact::RightBat,
+            },
+            bat_section: Some(section),
+        };
+        observations.push(GameObservation::Contact(contact));
+        observations.push(GameObservation::Event(GameEvent::BatHit { contact }));
+        true
+    }
+
+    fn step_vertical(
+        &mut self,
+        variant: ChipVariant,
+        boundaries: Option<(RasterRect, RasterRect)>,
+        observations: &mut Vec<GameObservation>,
+    ) {
         let previous = self.position.v_line;
         let next = match self.vertical_direction {
             VerticalDirection::Up => previous.saturating_sub(1),
@@ -310,12 +436,12 @@ impl BallState {
             VerticalDirection::Down => previous,
         };
         self.position.v_line = next;
-        if let Some(geometry) = geometry {
+        if let Some((top, bottom)) = boundaries {
             // TODO(HARDWARE-VERIFY): On a movement tick, advance X first, then
             // test the resulting ball rectangle against the field's inner edge.
             let boundary = match self.vertical_direction {
-                VerticalDirection::Up => geometry.top_boundary(),
-                VerticalDirection::Down => geometry.bottom_boundary(),
+                VerticalDirection::Up => top,
+                VerticalDirection::Down => bottom,
             };
             let ball_left = u32::from(self.position.h_clock);
             let line_left = u32::from(boundary.left);
@@ -328,6 +454,14 @@ impl BallState {
                         if previous >= inner_edge && next <= inner_edge {
                             self.position.v_line = inner_edge;
                             self.vertical_direction = VerticalDirection::Down;
+                            let contact = Contact {
+                                kind: BallContact::TopBoundary,
+                                bat_section: None,
+                            };
+                            observations.push(GameObservation::Contact(contact));
+                            observations.push(GameObservation::Event(
+                                GameEvent::BoundaryReflection { contact },
+                            ));
                         }
                     }
                     VerticalDirection::Down => {
@@ -335,6 +469,14 @@ impl BallState {
                         if previous <= max_top && next >= max_top {
                             self.position.v_line = max_top;
                             self.vertical_direction = VerticalDirection::Up;
+                            let contact = Contact {
+                                kind: BallContact::BottomBoundary,
+                                bat_section: None,
+                            };
+                            observations.push(GameObservation::Contact(contact));
+                            observations.push(GameObservation::Event(
+                                GameEvent::BoundaryReflection { contact },
+                            ));
                         }
                     }
                 }

@@ -1,10 +1,14 @@
-//! Deterministic Tennis scripts using provisional fixture geometry.
+//! Deterministic multi-game scripts using provisional fixture geometry.
 
 use ay3_core::chip::Ay38500;
 use ay3_core::config::ChipVariant;
 use ay3_core::game::ball::{BallAngle, BallState, HorizontalDirection, VerticalDirection};
-use ay3_core::game::geometry::{ProvisionalTennisGeometry, TennisGeometry};
-use ay3_core::game::TennisPhase;
+use ay3_core::game::geometry::{
+    ProvisionalSquashCourtGeometry, ProvisionalTennisGeometry, SquashCourtGeometry, TennisGeometry,
+};
+use ay3_core::game::{
+    Contact, GameEvent, GameObservation, PracticePhase, ResolvedGameSelection, TennisPhase,
+};
 use ay3_core::paddle::NormalisedPaddle;
 use ay3_core::pins::{DigitalInputPin, OutputPin, PaddleInputPin, PinDrive, PinLevel};
 use ay3_core::trace::MemoryTrace;
@@ -13,6 +17,14 @@ use ay3_core::video::player::{BatSize, PlayerGenerator, PlayerSide};
 use ay3_core::video::score::{ScoreGenerator, ScoreGeometry, ScoreGlyph, ScoreValue};
 
 pub type ScriptChip = Ay38500<MemoryTrace>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptGame {
+    Tennis,
+    Soccer,
+    Squash,
+    Practice,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestInputAction {
@@ -30,6 +42,7 @@ pub enum TestInputAction {
     ReleaseReset,
     AssertServe,
     ReleaseServe,
+    SelectGame(ScriptGame),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +64,8 @@ pub enum VideoSignal {
 pub enum ExpectedState {
     Scores(u8, u8),
     Phase(TennisPhase),
+    #[allow(dead_code)]
+    PracticePhase(PracticePhase),
     BallPosition(Option<RasterPoint>),
     HorizontalDirection(HorizontalDirection),
     VerticalDirection(VerticalDirection),
@@ -59,9 +74,16 @@ pub enum ExpectedState {
     ServePending(bool),
     BatBounds(PlayerSide, RasterRect),
     InputLevel(DigitalInputPin, PinLevel),
+    GameSelection(ResolvedGameSelection),
+    Contacts(Vec<Contact>),
+    GameEvents(Vec<GameEvent>),
     OutputDrive(OutputPin, Option<PinDrive>),
     Video(VideoSignal, Option<bool>),
-    Raster { frame: u64, h: u8, v: u16 },
+    Raster {
+        frame: u64,
+        h: u8,
+        v: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,11 +164,50 @@ fn fixture_score() -> ScoreGenerator {
     )
 }
 
-fn initial_chip(scenario: &Scenario) -> Result<ScriptChip, String> {
+fn initial_chip(scenario: &Scenario, practice: bool) -> Result<ScriptChip, String> {
     let mut chip = Ay38500::with_trace(scenario.variant, MemoryTrace::default())
         .with_provisional_score(fixture_score());
-    chip.set_provisional_tennis_geometry(fixture_geometry(scenario.variant)?)
+    if practice {
+        chip.drive(DigitalInputPin::Practice, PinDrive::Low);
+        let court = SquashCourtGeometry::new_provisional(
+            scenario.variant,
+            ProvisionalSquashCourtGeometry {
+                left_wall: RasterRect {
+                    left: 10,
+                    top: 5,
+                    width_clocks: 1,
+                    height_lines: 107,
+                },
+                top_boundary: RasterRect {
+                    left: 10,
+                    top: 5,
+                    width_clocks: 100,
+                    height_lines: 2,
+                },
+                bottom_boundary: RasterRect {
+                    left: 10,
+                    top: 110,
+                    width_clocks: 100,
+                    height_lines: 2,
+                },
+            },
+        )
         .map_err(|error| error.to_string())?;
+        chip.set_provisional_practice_court(court)
+            .map_err(|error| error.to_string())?;
+        chip.set_provisional_practice_bat(PlayerGenerator::new_provisional(
+            RasterPoint {
+                h_clock: 100,
+                v_line: 35,
+            },
+            BatSize::Large,
+        ))
+        .map_err(|error| error.to_string())?;
+    } else {
+        chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
+        chip.set_provisional_tennis_geometry(fixture_geometry(scenario.variant)?)
+            .map_err(|error| error.to_string())?;
+    }
     for (side, value) in [
         (PlayerSide::Left, scenario.initial_scores.0),
         (PlayerSide::Right, scenario.initial_scores.1),
@@ -158,8 +219,13 @@ fn initial_chip(scenario: &Scenario) -> Result<ScriptChip, String> {
         .map_err(|error| error.to_string())?;
     }
     if let Some(ball) = scenario.initial_ball {
-        chip.set_tennis_ball_state(ball)
-            .map_err(|error| error.to_string())?;
+        if practice {
+            chip.set_practice_ball_state(ball)
+                .map_err(|error| error.to_string())?;
+        } else {
+            chip.set_tennis_ball_state(ball)
+                .map_err(|error| error.to_string())?;
+        }
     }
     Ok(chip)
 }
@@ -168,11 +234,13 @@ fn context(scenario: &Scenario, chip: &ScriptChip, last: Option<ScriptedInputEve
     let timing = chip.timing();
     let raster = timing.raster_position();
     format!(
-        "scenario {}; master clock {}; raster H={} V={}; phase {:?}; last scripted event {:?}",
+        "scenario {}; master clock {}; raster H={} V={}; current game {:?}; game state {:?}; Tennis phase {:?}; last scripted event {:?}",
         scenario.name,
         timing.master_clock(),
         raster.horizontal_clock(),
         raster.vertical_line(),
+        chip.game_selection(),
+        chip.game_state(),
         chip.tennis_state().phase(),
         last
     )
@@ -191,13 +259,37 @@ fn apply(chip: &mut ScriptChip, action: TestInputAction) -> Result<(), String> {
         TestInputAction::ReleaseReset => chip.drive(DigitalInputPin::Reset, PinDrive::Open),
         TestInputAction::AssertServe => chip.drive_manual_serve_action(PinDrive::Low),
         TestInputAction::ReleaseServe => chip.drive_manual_serve_action(PinDrive::Open),
+        TestInputAction::SelectGame(game) => {
+            for pin in [
+                DigitalInputPin::Tennis,
+                DigitalInputPin::Soccer,
+                DigitalInputPin::Squash,
+                DigitalInputPin::Practice,
+            ] {
+                chip.drive(pin, PinDrive::Open);
+            }
+            chip.drive(
+                match game {
+                    ScriptGame::Tennis => DigitalInputPin::Tennis,
+                    ScriptGame::Soccer => DigitalInputPin::Soccer,
+                    ScriptGame::Squash => DigitalInputPin::Squash,
+                    ScriptGame::Practice => DigitalInputPin::Practice,
+                },
+                PinDrive::Low,
+            );
+        }
     }
     Ok(())
 }
 
-fn check(chip: &ScriptChip, state: &ExpectedState) -> Result<(), String> {
+fn check(chip: &ScriptChip, state: &ExpectedState, practice: bool) -> Result<(), String> {
     let game = chip.tennis_state();
-    let ball = game.ball();
+    let practice_game = chip.practice_state();
+    let ball = if practice {
+        practice_game.ball()
+    } else {
+        game.ball()
+    };
     macro_rules! compare {
         ($expected:expr, $actual:expr) => {{
             let expected = $expected;
@@ -208,11 +300,19 @@ fn check(chip: &ScriptChip, state: &ExpectedState) -> Result<(), String> {
         }};
     }
     match state {
-        ExpectedState::Scores(left, right) => compare!(
-            (*left, *right),
-            (game.left_score().get(), game.right_score().get())
-        ),
+        ExpectedState::Scores(left, right) => {
+            let actual = if practice {
+                (
+                    practice_game.score().get(),
+                    practice_game.right_score().get(),
+                )
+            } else {
+                (game.left_score().get(), game.right_score().get())
+            };
+            compare!((*left, *right), actual);
+        }
         ExpectedState::Phase(phase) => compare!(*phase, game.phase()),
+        ExpectedState::PracticePhase(phase) => compare!(*phase, practice_game.phase()),
         ExpectedState::BallPosition(position) => {
             compare!(*position, ball.map(|ball| ball.position()))
         }
@@ -227,12 +327,46 @@ fn check(chip: &ScriptChip, state: &ExpectedState) -> Result<(), String> {
         ExpectedState::MovementCounter(counter) => {
             compare!(Some(*counter), ball.map(|ball| ball.movement_counter()))
         }
-        ExpectedState::ServePending(pending) => compare!(*pending, game.manual_serve_pending()),
-        ExpectedState::BatBounds(side, bounds) => compare!(
-            Some(*bounds),
-            game.geometry().map(|geometry| geometry.bat(*side).bounds())
+        ExpectedState::ServePending(pending) => compare!(
+            *pending,
+            if practice {
+                practice_game.manual_serve_pending()
+            } else {
+                game.manual_serve_pending()
+            }
         ),
+        ExpectedState::BatBounds(side, bounds) => {
+            let actual = if practice && *side == PlayerSide::Right {
+                practice_game.bat().map(|bat| bat.bounds())
+            } else {
+                game.geometry().map(|geometry| geometry.bat(*side).bounds())
+            };
+            compare!(Some(*bounds), actual);
+        }
         ExpectedState::InputLevel(pin, level) => compare!(*level, chip.resolved_input(*pin)),
+        ExpectedState::GameSelection(selection) => compare!(*selection, chip.game_selection()),
+        ExpectedState::Contacts(expected) => {
+            let actual: Vec<_> = chip
+                .game_observations()
+                .iter()
+                .filter_map(|observation| match observation {
+                    GameObservation::Contact(contact) => Some(*contact),
+                    GameObservation::Event(_) => None,
+                })
+                .collect();
+            compare!(expected, &actual);
+        }
+        ExpectedState::GameEvents(expected) => {
+            let actual: Vec<_> = chip
+                .game_observations()
+                .iter()
+                .filter_map(|observation| match observation {
+                    GameObservation::Event(event) => Some(*event),
+                    GameObservation::Contact(_) => None,
+                })
+                .collect();
+            compare!(expected, &actual);
+        }
         ExpectedState::OutputDrive(pin, drive) => compare!(
             Some(*drive),
             chip.snapshot()
@@ -270,7 +404,18 @@ fn check(chip: &ScriptChip, state: &ExpectedState) -> Result<(), String> {
 
 /// Events at clock T run in declaration order after T clocks and before the
 /// expectations at T; the next chip clock runs only after those checks.
+/// Contact and game-event expectations inspect the clock just completed at T;
+/// they are empty at T=0 and after any clock with no such observations.
 pub fn run(scenario: &Scenario) -> Result<ScriptChip, String> {
+    run_with_fixture(scenario, false)
+}
+
+#[allow(dead_code)]
+pub fn run_practice(scenario: &Scenario) -> Result<ScriptChip, String> {
+    run_with_fixture(scenario, true)
+}
+
+fn run_with_fixture(scenario: &Scenario, practice: bool) -> Result<ScriptChip, String> {
     if scenario
         .events
         .windows(2)
@@ -305,7 +450,7 @@ pub fn run(scenario: &Scenario) -> Result<ScriptChip, String> {
             scenario.name, scenario.end_clock
         ));
     }
-    let mut chip = initial_chip(scenario)
+    let mut chip = initial_chip(scenario, practice)
         .map_err(|error| format!("scenario {}: initial state: {error}", scenario.name))?;
     let (mut event_index, mut expectation_index) = (0, 0);
     let mut last = None;
@@ -338,7 +483,7 @@ pub fn run(scenario: &Scenario) -> Result<ScriptChip, String> {
             .filter(|expectation| expectation.clock == next)
         {
             for state in &expectation.states {
-                check(&chip, state)
+                check(&chip, state, practice)
                     .map_err(|error| format!("{}; {error}", context(scenario, &chip, last)))?;
             }
             expectation_index += 1;

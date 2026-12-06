@@ -47,6 +47,7 @@ fn geometry(variant: ChipVariant, bats_on_planes: bool) -> TennisGeometry {
 
 fn configured_chip(variant: ChipVariant) -> Ay38500 {
     let mut chip = Ay38500::new(variant);
+    chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
     chip.set_provisional_tennis_geometry(geometry(variant, false))
         .unwrap();
     chip
@@ -156,6 +157,7 @@ fn a_valid_hit_takes_priority_over_a_simultaneous_scoring_plane() {
         ),
     ] {
         let mut chip = Ay38500::new(variant);
+        chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
         chip.set_provisional_tennis_geometry(geometry(variant, true))
             .unwrap();
         let bat = chip.tennis_state().geometry().unwrap().bat(side).bounds();
@@ -196,6 +198,7 @@ fn scores_are_independent_until_game_over() {
 fn score_video_tracks_game_state_and_reports_same_clock_transitions() {
     let variant = ChipVariant::Ay38500;
     let mut chip = Ay38500::new(variant).with_provisional_score(score_fixture());
+    chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
     chip.set_provisional_tennis_geometry(geometry(variant, false))
         .unwrap();
     assert_eq!(chip.video_sample().score_field, Some(true));
@@ -291,6 +294,7 @@ fn scoring_planes_at_raster_edges_remain_reachable() {
         (124, HorizontalDirection::Right, (1, 0)),
     ] {
         let mut chip = Ay38500::new(variant);
+        chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
         chip.set_provisional_tennis_geometry(geometry.clone())
             .unwrap();
         install_ball(&mut chip, x, 20, direction);
@@ -593,6 +597,7 @@ fn reset_updates_score_video_and_waits_for_geometry_if_needed() {
     assert_eq!(chip.video_sample().score_field, Some(false));
 
     let mut chip = Ay38500::new(variant);
+    chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
     chip.drive(DigitalInputPin::ManualServe, PinDrive::Low);
     chip.drive(DigitalInputPin::Reset, PinDrive::Low);
     chip.run_clocks(10);

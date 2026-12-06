@@ -2,7 +2,7 @@ use ay3_core::chip::Ay38500;
 use ay3_core::config::ChipVariant;
 use ay3_core::game::ball::{BallAngle, BallState, HorizontalDirection, VerticalDirection};
 use ay3_core::game::TennisState;
-use ay3_core::pins::OutputPin;
+use ay3_core::pins::{DigitalInputPin, OutputPin, PinDrive};
 use ay3_core::timing::{InvalidRasterPosition, RasterPosition};
 use ay3_core::video::ball::BallGenerator;
 use ay3_core::video::field::FieldGenerator;
@@ -194,6 +194,7 @@ fn game_ball_video_follows_current_state() {
     for variant in [ChipVariant::Ay38500, ChipVariant::Ay38500_1] {
         let mut chip = Ay38500::new(variant);
         assert_eq!(chip.tennis_state(), &TennisState::new());
+        chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
         assert_eq!(chip.video_sample().ball, None);
         let mut state = BallState::new(
             position(variant, 0, 0),

@@ -6,14 +6,112 @@ use crate::video::geometry::BALL_SIZE;
 use crate::video::player::PlayerSide;
 use crate::video::score::ScoreValue;
 
-/// Tennis ball state.
+/// Shared ball state and movement mechanisms.
 pub mod ball;
 
-/// Provisional Tennis gameplay and video geometry.
+/// Provisional gameplay and video geometry.
 pub mod geometry;
 
-use ball::{BallAngle, BallInteractions, BallState, HorizontalDirection, VerticalDirection};
+/// Independent Practice gameplay state.
+pub mod practice;
+
+/// Independent Squash state.
+pub mod squash;
+
+use ball::{
+    BallAngle, BallInteractions, BallState, BatSection, HorizontalDirection, VerticalDirection,
+};
 use geometry::TennisGeometry;
+pub use practice::{PracticePhase, PracticeState};
+pub use squash::{EnabledPlayer, SquashState};
+
+/// Resolution of the four active-low ball-game selector inputs.
+///
+/// In an invalid mask, bits 0 through 3 represent pins 20 through 23
+/// (Tennis, Soccer, Squash and Practice), respectively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedGameSelection {
+    Tennis,
+    Soccer,
+    Squash,
+    Practice,
+    None,
+    Invalid { mask: u8 },
+}
+
+/// Soccer gameplay is not implemented yet.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SoccerState;
+
+/// A read-only view of the uniquely selected game's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameState<'a> {
+    Tennis(&'a TennisState),
+    Practice(&'a PracticeState),
+    Squash(&'a SquashState),
+    Soccer(&'a SoccerState),
+}
+
+/// Semantic surfaces and player elements a ball can contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BallContact {
+    TopBoundary,
+    BottomBoundary,
+    LeftWall,
+    LeftBat,
+    RightBat,
+    LeftGoalkeeper,
+    RightGoalkeeper,
+    LeftForward,
+    RightForward,
+    LeftGoal,
+    RightGoal,
+}
+
+/// An actual ball contact, including the struck section when applicable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contact {
+    pub kind: BallContact,
+    pub bat_section: Option<BatSection>,
+}
+
+/// An observed result of game logic, not an instruction to perform it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameEvent {
+    BoundaryReflection {
+        contact: Contact,
+    },
+    WallReflection {
+        contact: Contact,
+    },
+    BatHit {
+        contact: Contact,
+    },
+    GoalkeeperHit {
+        contact: Contact,
+    },
+    ForwardHit {
+        contact: Contact,
+    },
+    Score {
+        scorer: PlayerSide,
+        score: ScoreValue,
+    },
+    Goal {
+        goal: BallContact,
+        scorer: PlayerSide,
+    },
+    ServeStarted {
+        target: PlayerSide,
+    },
+}
+
+/// A contact or game event, ordered as it occurred during a clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameObservation {
+    Contact(Contact),
+    Event(GameEvent),
+}
 
 /// Emulator phases for Tennis, not manufacturer terminology.
 ///
@@ -155,6 +253,7 @@ impl TennisState {
         fast: bool,
         four_angles: bool,
         automatic_serve: bool,
+        observations: &mut Vec<GameObservation>,
     ) -> Option<(BallState, bool)> {
         if matches!(
             self.phase,
@@ -190,6 +289,9 @@ impl TennisState {
                 self.serve_target = None;
                 self.manual_serve_pending = false;
                 self.phase = TennisPhase::Playing;
+                observations.push(GameObservation::Event(GameEvent::ServeStarted {
+                    target: side,
+                }));
                 return Some((ball, false));
             }
             self.phase = TennisPhase::WaitingForServe;
@@ -206,6 +308,7 @@ impl TennisState {
                 bat_hits: !game_over,
                 scoring: !game_over,
             },
+            observations,
         );
         if let Some(side) = missed {
             let score = match side {
@@ -213,6 +316,14 @@ impl TennisState {
                 PlayerSide::Right => &mut self.left_score,
             };
             score.increment_saturating();
+            let scorer = match side {
+                PlayerSide::Left => PlayerSide::Right,
+                PlayerSide::Right => PlayerSide::Left,
+            };
+            observations.push(GameObservation::Event(GameEvent::Score {
+                scorer,
+                score: *score,
+            }));
             self.phase = if score.get() == 15 {
                 TennisPhase::GameOver
             } else {

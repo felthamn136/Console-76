@@ -1,6 +1,9 @@
 use ay3_core::chip::Ay38500;
 use ay3_core::config::ChipVariant;
-use ay3_core::game::geometry::{ProvisionalTennisGeometry, TennisGeometry};
+use ay3_core::game::geometry::{
+    ProvisionalSquashCourtGeometry, ProvisionalTennisGeometry, SquashCourtGeometry, TennisGeometry,
+};
+use ay3_core::game::{GameState, ResolvedGameSelection};
 use ay3_core::paddle::NormalisedPaddle;
 use ay3_core::pins::{DigitalInputPin, PaddleInputPin, PinDrive, PinLevel};
 use ay3_core::video::geometry::{RasterPoint, RasterRect};
@@ -11,15 +14,43 @@ use macroquad::prelude::*;
 use std::error::Error;
 
 #[cfg(test)]
+#[path = "../../ay3-core/tests/support/practice_scenarios.rs"]
+mod practice_scenarios;
+#[cfg(test)]
 #[path = "../../ay3-core/tests/support/tennis_scenarios.rs"]
 mod tennis_scenarios;
 #[cfg(test)]
 #[path = "../../ay3-core/tests/support/tennis_script.rs"]
 mod tennis_script;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GameMode {
+    Tennis,
+    Practice,
+}
+
+fn parse_mode(args: impl IntoIterator<Item = String>) -> Result<GameMode, String> {
+    let mut args = args.into_iter();
+    let mode = match args.next().as_deref() {
+        None | Some("--tennis") => GameMode::Tennis,
+        Some("--practice") => GameMode::Practice,
+        Some(arg) => {
+            return Err(format!(
+                "unknown option {arg:?}; use --tennis or --practice"
+            ))
+        }
+    };
+    if let Some(arg) = args.next() {
+        return Err(format!(
+            "unexpected argument {arg:?}; use --tennis or --practice"
+        ));
+    }
+    Ok(mode)
+}
+
 // TODO(GEOMETRY-VERIFY): This court and the score glyphs are playable fixtures,
 // not verified AY-3-8500 positions or numeral shapes.
-fn tennis_fixture() -> Result<Ay38500, Box<dyn Error>> {
+fn game_fixture(mode: GameMode) -> Result<Ay38500, Box<dyn Error>> {
     let variant = ChipVariant::Ay38500;
     let bat = |h_clock| {
         PlayerGenerator::new_provisional(
@@ -30,36 +61,38 @@ fn tennis_fixture() -> Result<Ay38500, Box<dyn Error>> {
             BatSize::Large,
         )
     };
-    let geometry = TennisGeometry::new_provisional(
-        variant,
-        ProvisionalTennisGeometry {
-            top_boundary: RasterRect {
-                left: 9,
-                top: 40,
-                width_clocks: 110,
-                height_lines: 2,
+    let tennis_geometry = || {
+        TennisGeometry::new_provisional(
+            variant,
+            ProvisionalTennisGeometry {
+                top_boundary: RasterRect {
+                    left: 9,
+                    top: 40,
+                    width_clocks: 110,
+                    height_lines: 2,
+                },
+                bottom_boundary: RasterRect {
+                    left: 9,
+                    top: 260,
+                    width_clocks: 110,
+                    height_lines: 2,
+                },
+                other_field_elements: (50..255)
+                    .step_by(12)
+                    .map(|top| RasterRect {
+                        left: 63,
+                        top,
+                        width_clocks: 1,
+                        height_lines: 6,
+                    })
+                    .collect(),
+                left_bat: bat(20),
+                right_bat: bat(108),
+                left_scoring_plane: 9,
+                right_scoring_plane: 119,
             },
-            bottom_boundary: RasterRect {
-                left: 9,
-                top: 260,
-                width_clocks: 110,
-                height_lines: 2,
-            },
-            other_field_elements: (50..255)
-                .step_by(12)
-                .map(|top| RasterRect {
-                    left: 63,
-                    top,
-                    width_clocks: 1,
-                    height_lines: 6,
-                })
-                .collect(),
-            left_bat: bat(20),
-            right_bat: bat(108),
-            left_scoring_plane: 9,
-            right_scoring_plane: 119,
-        },
-    )?;
+        )
+    };
     let segments = [
         RasterRect {
             left: 0,
@@ -133,11 +166,48 @@ fn tennis_fixture() -> Result<Ay38500, Box<dyn Error>> {
         ScoreValue::ZERO,
     );
     let mut chip = Ay38500::new(variant).with_provisional_score(score);
-    chip.set_provisional_tennis_geometry(geometry)?;
+    match mode {
+        GameMode::Tennis => chip.set_provisional_tennis_geometry(tennis_geometry()?)?,
+        GameMode::Practice => {
+            let court = SquashCourtGeometry::new_provisional(
+                variant,
+                ProvisionalSquashCourtGeometry {
+                    left_wall: RasterRect {
+                        left: 9,
+                        top: 40,
+                        width_clocks: 1,
+                        height_lines: 222,
+                    },
+                    top_boundary: RasterRect {
+                        left: 9,
+                        top: 40,
+                        width_clocks: 110,
+                        height_lines: 2,
+                    },
+                    bottom_boundary: RasterRect {
+                        left: 9,
+                        top: 260,
+                        width_clocks: 110,
+                        height_lines: 2,
+                    },
+                },
+            )?;
+            chip.set_provisional_practice_court(court)?;
+            chip.set_provisional_practice_bat(bat(108))?;
+        }
+    }
     let center = NormalisedPaddle::new(0.5)?;
-    chip.set_paddle_position(PaddleInputPin::LeftBat, center)?;
+    if mode == GameMode::Tennis {
+        chip.set_paddle_position(PaddleInputPin::LeftBat, center)?;
+    }
     chip.set_paddle_position(PaddleInputPin::RightBat, center)?;
-    chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
+    chip.drive(
+        match mode {
+            GameMode::Tennis => DigitalInputPin::Tennis,
+            GameMode::Practice => DigitalInputPin::Practice,
+        },
+        PinDrive::Low,
+    );
     chip.drive(DigitalInputPin::ManualServe, PinDrive::Low);
     chip.drive(DigitalInputPin::Reset, PinDrive::Low);
     chip.drive(DigitalInputPin::Reset, PinDrive::Open);
@@ -167,8 +237,8 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn new() -> Result<Self, Box<dyn Error>> {
-        let chip = tennis_fixture()?;
+    fn new(mode: GameMode) -> Result<Self, Box<dyn Error>> {
+        let chip = game_fixture(mode)?;
         let size = chip.timing().variant().clocks_per_frame() as usize;
         let mut pixels = Vec::with_capacity(size * 4);
         for _ in 0..size {
@@ -221,10 +291,11 @@ impl Viewer {
 
         let delta =
             0.025 * f64::from(clocks) / f64::from(self.chip.timing().variant().clocks_per_frame());
+        let tennis_selected = self.chip.game_selection() == ResolvedGameSelection::Tennis;
         for (up, down, value, pin) in [
             (
-                input.left_up,
-                input.left_down,
+                input.left_up && tennis_selected,
+                input.left_down && tennis_selected,
                 &mut self.left_paddle,
                 PaddleInputPin::LeftBat,
             ),
@@ -261,7 +332,7 @@ impl Viewer {
 
 fn window_conf() -> Conf {
     Conf {
-        window_title: "AY-3-8500 Tennis (provisional)".to_owned(),
+        window_title: "AY-3-8500 (provisional)".to_owned(),
         window_width: 1000,
         window_height: 760,
         window_resizable: true,
@@ -271,7 +342,14 @@ fn window_conf() -> Conf {
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    let mut viewer = match Viewer::new() {
+    let mode = match parse_mode(std::env::args().skip(1)) {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("ay3-desktop: {error}");
+            std::process::exit(2);
+        }
+    };
+    let mut viewer = match Viewer::new(mode) {
         Ok(viewer) => viewer,
         Err(error) => {
             eprintln!("ay3-desktop: {error}");
@@ -338,20 +416,40 @@ async fn main() {
         let x = 40.0 + raster_width;
         let timing = viewer.chip.timing();
         let raster = timing.raster_position();
-        let state = viewer.chip.tennis_state();
+        let (game, phase, score) = match viewer.chip.game_state() {
+            Some(GameState::Tennis(state)) => (
+                "Tennis",
+                format!("{:?}", state.phase()),
+                format!(
+                    "{} - {}",
+                    state.left_score().get(),
+                    state.right_score().get()
+                ),
+            ),
+            Some(GameState::Practice(state)) => (
+                "Practice",
+                format!("{:?}", state.phase()),
+                format!(
+                    "misses {} (other {})",
+                    state.score().get(),
+                    state.right_score().get()
+                ),
+            ),
+            _ => (
+                "Unselected",
+                "unavailable".to_owned(),
+                "unavailable".to_owned(),
+            ),
+        };
         let setting = |pin| viewer.chip.resolved_input(pin) == PinLevel::Low;
         let lines = [
-            "Tennis (provisional fixture)".to_owned(),
+            format!("{game} (provisional fixture)"),
             format!(
                 "Status: {}",
                 if viewer.paused { "paused" } else { "running" }
             ),
-            format!("Phase: {:?}", state.phase()),
-            format!(
-                "Score: {} - {}",
-                state.left_score().get(),
-                state.right_score().get()
-            ),
+            format!("Phase: {phase}"),
+            format!("Score: {score}"),
             format!(
                 "B speed: {}",
                 if setting(DigitalInputPin::BallSpeed) {
@@ -392,7 +490,11 @@ async fn main() {
                 timing.frame_counter()
             ),
             String::new(),
-            "W / S: left bat".to_owned(),
+            if game == "Practice" {
+                "W / S: unused in Practice".to_owned()
+            } else {
+                "W / S: left bat".to_owned()
+            },
             "Up / Down: right bat".to_owned(),
             "Space: manual serve".to_owned(),
             "R: reset".to_owned(),
@@ -413,13 +515,248 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ay3_core::game::TennisPhase;
+    use ay3_core::game::{PracticePhase, TennisPhase};
     use ay3_core::video::frame::LogicalFrame;
     use frame_export::{render, write_png, Mode};
 
     #[test]
+    fn game_option_selects_the_physical_pin() {
+        assert_eq!(parse_mode(Vec::new()).unwrap(), GameMode::Tennis);
+        assert_eq!(
+            parse_mode(["--tennis".to_owned()]).unwrap(),
+            GameMode::Tennis
+        );
+        assert_eq!(
+            parse_mode(["--practice".to_owned()]).unwrap(),
+            GameMode::Practice
+        );
+        assert!(parse_mode(["--squash".to_owned()]).is_err());
+        assert!(parse_mode(["--practice".to_owned(), "--tennis".to_owned()]).is_err());
+
+        for (mode, expected, selected, other) in [
+            (
+                GameMode::Tennis,
+                ResolvedGameSelection::Tennis,
+                DigitalInputPin::Tennis,
+                DigitalInputPin::Practice,
+            ),
+            (
+                GameMode::Practice,
+                ResolvedGameSelection::Practice,
+                DigitalInputPin::Practice,
+                DigitalInputPin::Tennis,
+            ),
+        ] {
+            let viewer = Viewer::new(mode).unwrap();
+            assert_eq!(viewer.chip.game_selection(), expected);
+            assert_eq!(viewer.chip.input_drive(selected), PinDrive::Low);
+            assert_eq!(viewer.chip.input_drive(other), PinDrive::Open);
+            assert_eq!(
+                viewer.chip.input_drive(DigitalInputPin::Squash),
+                PinDrive::Open
+            );
+            assert_eq!(
+                viewer.chip.input_drive(DigitalInputPin::Soccer),
+                PinDrive::Open
+            );
+        }
+    }
+
+    #[test]
+    fn practice_host_controls_only_apply_supported_inputs() {
+        let mut viewer = Viewer::new(GameMode::Practice).unwrap();
+        let mut expected = viewer.chip.clone();
+        let input = HostControls {
+            left_up: true,
+            right_down: true,
+            reset: true,
+            serve: true,
+            toggle_speed: true,
+            toggle_size: true,
+            toggle_angles: true,
+            toggle_serve_mode: true,
+            ..Default::default()
+        };
+        viewer.apply_controls(input, 39_936).unwrap();
+        for pin in [
+            DigitalInputPin::BallSpeed,
+            DigitalInputPin::BatSize,
+            DigitalInputPin::BallAngles,
+        ] {
+            expected.drive(pin, PinDrive::Low);
+        }
+        expected.drive(DigitalInputPin::ManualServe, PinDrive::Open);
+        expected.drive(DigitalInputPin::Reset, PinDrive::Low);
+        expected.drive_manual_serve_action(PinDrive::Low);
+        expected
+            .set_paddle_position(
+                PaddleInputPin::RightBat,
+                NormalisedPaddle::new(0.525).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(viewer.left_paddle, 0.5);
+        assert_eq!(viewer.chip, expected);
+        viewer.advance(1);
+        expected.clock();
+        assert_eq!(viewer.chip, expected);
+        assert_eq!(viewer.chip.practice_state().phase(), PracticePhase::Playing);
+        viewer.apply_controls(HostControls::default(), 0).unwrap();
+        expected.drive(DigitalInputPin::Reset, PinDrive::Open);
+        expected.drive_manual_serve_action(PinDrive::Open);
+        assert_eq!(viewer.chip, expected);
+    }
+
+    #[test]
+    fn practice_reset_and_serve_match_headless_scenarios_at_each_clock() {
+        for name in ["practice_reset", "practice_basic_serve"] {
+            let original = practice_scenarios::scenarios()
+                .into_iter()
+                .find(|scenario| scenario.name == name)
+                .unwrap();
+            let mut viewer = Viewer::new(GameMode::Practice).unwrap();
+            viewer
+                .apply_controls(
+                    HostControls {
+                        reset: true,
+                        toggle_serve_mode: name == "practice_reset",
+                        ..Default::default()
+                    },
+                    0,
+                )
+                .unwrap();
+            for clock in 0..=original.end_clock {
+                if clock > 0 {
+                    viewer.advance(1);
+                    if name == "practice_reset" {
+                        viewer.apply_controls(HostControls::default(), 0).unwrap();
+                    }
+                }
+                let mut scenario = original.clone();
+                scenario.end_clock = clock;
+                scenario.events.retain(|event| event.clock <= clock);
+                scenario
+                    .expectations
+                    .retain(|expectation| expectation.clock <= clock);
+                let scripted = tennis_script::run_practice(&scenario).unwrap();
+                let actual = viewer.chip.practice_state();
+                let expected = scripted.practice_state();
+                assert_eq!(
+                    viewer.chip.timing(),
+                    scripted.timing(),
+                    "{name} clock {clock}"
+                );
+                assert_eq!(actual.phase(), expected.phase(), "{name} clock {clock}");
+                assert_eq!(
+                    (actual.score(), actual.right_score()),
+                    (expected.score(), expected.right_score()),
+                    "{name} clock {clock}"
+                );
+                assert_eq!(
+                    actual.manual_serve_pending(),
+                    expected.manual_serve_pending(),
+                    "{name} clock {clock}"
+                );
+                assert_eq!(
+                    actual.ball().map(|b| (
+                        b.horizontal_direction(),
+                        b.vertical_direction(),
+                        b.angle(),
+                        b.movement_counter(),
+                        b.vertical_phase()
+                    )),
+                    expected.ball().map(|b| (
+                        b.horizontal_direction(),
+                        b.vertical_direction(),
+                        b.angle(),
+                        b.movement_counter(),
+                        b.vertical_phase()
+                    )),
+                    "{name} clock {clock}"
+                );
+                assert_eq!(
+                    viewer.chip.game_observations(),
+                    scripted.game_observations(),
+                    "{name} clock {clock}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn practice_viewer_frame_matches_headless_capture() {
+        let mut viewer = Viewer::new(GameMode::Practice).unwrap();
+        let mut reference = viewer.chip.clone();
+        viewer.advance(reference.timing().variant().clocks_per_frame());
+        let frame = LogicalFrame::capture(&mut reference).unwrap();
+        assert_eq!(viewer.chip, reference);
+        let image = render(&frame, Mode::Monochrome, 1).unwrap();
+        for (rgba, rgb) in viewer
+            .pixels
+            .chunks_exact(4)
+            .zip(image.pixels.chunks_exact(3))
+        {
+            assert_eq!(&rgba[..3], rgb);
+        }
+    }
+
+    #[test]
+    fn simulated_practice_controls_hit_wall_miss_and_reset() {
+        use ay3_core::game::ball::HorizontalDirection;
+        let mut viewer = Viewer::new(GameMode::Practice).unwrap();
+        let frame = viewer.chip.timing().variant().clocks_per_frame();
+        let mut hit = false;
+        let mut wall = false;
+        for index in 0..180 {
+            viewer
+                .apply_controls(
+                    HostControls {
+                        right_down: index < 2,
+                        right_up: wall,
+                        toggle_speed: index == 0,
+                        ..Default::default()
+                    },
+                    frame,
+                )
+                .unwrap();
+            viewer.advance(frame);
+            if let Some(ball) = viewer.chip.practice_state().ball() {
+                if ball.horizontal_direction() == HorizontalDirection::Left {
+                    hit = true;
+                } else if hit {
+                    wall = true;
+                }
+            }
+            if wall && viewer.chip.practice_state().score().get() > 0 {
+                break;
+            }
+        }
+        assert!(hit, "player did not return the serve");
+        assert!(wall, "ball did not return from the wall");
+        assert!(
+            viewer.chip.practice_state().score().get() > 0,
+            "miss was not scored"
+        );
+        viewer
+            .apply_controls(
+                HostControls {
+                    reset: true,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(viewer.chip.practice_state().score(), ScoreValue::ZERO);
+        assert_eq!(
+            viewer.chip.practice_state().phase(),
+            PracticePhase::WaitingForServe
+        );
+        viewer.advance(1);
+        assert_eq!(viewer.chip.practice_state().phase(), PracticePhase::Playing);
+    }
+
+    #[test]
     fn stepping_and_reset_use_core_clock_and_pin_interfaces() {
-        let mut viewer = Viewer::new().unwrap();
+        let mut viewer = Viewer::new(GameMode::Tennis).unwrap();
         let mut expected = viewer.chip.clone();
         viewer.paused = true;
         for clocks in [1, 128, 39_936] {
@@ -459,7 +796,7 @@ mod tests {
 
     #[test]
     fn host_controls_match_hardware_input_sequence() {
-        let mut viewer = Viewer::new().unwrap();
+        let mut viewer = Viewer::new(GameMode::Tennis).unwrap();
         let mut expected = viewer.chip.clone();
         let input = HostControls {
             left_up: true,
@@ -514,7 +851,7 @@ mod tests {
                 .find(|scenario| scenario.name == name)
                 .unwrap();
             let scripted = tennis_script::run(&scenario).unwrap();
-            let mut viewer = Viewer::new().unwrap();
+            let mut viewer = Viewer::new(GameMode::Tennis).unwrap();
             viewer
                 .apply_controls(
                     HostControls {
@@ -557,7 +894,7 @@ mod tests {
 
     #[test]
     fn paddle_inputs_are_independent_clamped_and_clock_scaled() {
-        let mut viewer = Viewer::new().unwrap();
+        let mut viewer = Viewer::new(GameMode::Tennis).unwrap();
         let input = HostControls {
             left_up: true,
             right_down: true,
@@ -600,7 +937,7 @@ mod tests {
 
     #[test]
     fn simulated_host_controls_can_play_a_complete_two_player_game() {
-        let mut viewer = Viewer::new().unwrap();
+        let mut viewer = Viewer::new(GameMode::Tennis).unwrap();
         let frame = viewer.chip.timing().variant().clocks_per_frame();
         let mut input = HostControls {
             left_up: true,
@@ -638,7 +975,7 @@ mod tests {
 
     #[test]
     fn completed_viewer_frame_matches_headless_exported_png() {
-        let mut viewer = Viewer::new().unwrap();
+        let mut viewer = Viewer::new(GameMode::Tennis).unwrap();
         let mut reference = viewer.chip.clone();
         viewer.advance(reference.timing().variant().clocks_per_frame());
         let frame = LogicalFrame::capture(&mut reference).unwrap();

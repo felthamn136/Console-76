@@ -1,19 +1,22 @@
 //! Reusable scripts; all court coordinates and rebound mapping are provisional.
 
 use super::tennis_script::{
-    ExpectedState as E, Scenario, ScriptedExpectation, ScriptedInputEvent, TestInputAction as A,
-    VideoSignal,
+    ExpectedState as E, Scenario, ScriptGame, ScriptedExpectation, ScriptedInputEvent,
+    TestInputAction as A, VideoSignal,
 };
 use ay3_core::config::ChipVariant;
 use ay3_core::game::ball::{
-    BallAngle as Angle, BallState, HorizontalDirection as H, VerticalDirection as V,
+    BallAngle as Angle, BallState, BatSection, HorizontalDirection as H, VerticalDirection as V,
 };
-use ay3_core::game::TennisPhase as Phase;
+use ay3_core::game::{
+    BallContact, Contact, GameEvent, ResolvedGameSelection as Selection, TennisPhase as Phase,
+};
 use ay3_core::paddle::NormalisedPaddle;
 use ay3_core::pins::{DigitalInputPin as Pin, OutputPin, PinDrive, PinLevel};
 use ay3_core::timing::RasterPosition;
 use ay3_core::video::geometry::{RasterPoint, RasterRect};
 use ay3_core::video::player::PlayerSide;
+use ay3_core::video::score::ScoreValue;
 
 const VARIANT: ChipVariant = ChipVariant::Ay38500;
 
@@ -143,6 +146,10 @@ pub fn scenarios() -> Vec<Scenario> {
                         E::BallPosition(Some(point(59, 56))),
                         E::HorizontalDirection(H::Right),
                         E::MovementCounter(0),
+                        E::Contacts(vec![]),
+                        E::GameEvents(vec![GameEvent::ServeStarted {
+                            target: PlayerSide::Right,
+                        }]),
                     ],
                 ),
                 expect(
@@ -161,16 +168,28 @@ pub fn scenarios() -> Vec<Scenario> {
         ),
     ];
 
-    for (name, y, incoming, contact, outgoing) in [
-        ("tennis_top_boundary_reflection", 8, V::Up, 7, V::Down),
+    for (name, y, incoming, contact, outgoing, kind) in [
+        (
+            "tennis_top_boundary_reflection",
+            8,
+            V::Up,
+            7,
+            V::Down,
+            BallContact::TopBoundary,
+        ),
         (
             "tennis_bottom_boundary_reflection",
             104,
             V::Down,
             105,
             V::Up,
+            BallContact::BottomBoundary,
         ),
     ] {
+        let observed = Contact {
+            kind,
+            bat_section: None,
+        };
         scripts.push(scenario(
             name,
             (0, 0),
@@ -182,6 +201,8 @@ pub fn scenarios() -> Vec<Scenario> {
                     vec![
                         E::BallPosition(Some(point(51, y))),
                         E::VerticalDirection(incoming),
+                        E::Contacts(vec![]),
+                        E::GameEvents(vec![]),
                     ],
                 ),
                 expect(
@@ -191,16 +212,40 @@ pub fn scenarios() -> Vec<Scenario> {
                         E::HorizontalDirection(H::Right),
                         E::VerticalDirection(outgoing),
                         E::Angle(Angle::Degrees40),
+                        E::Contacts(vec![observed]),
+                        E::GameEvents(vec![GameEvent::BoundaryReflection { contact: observed }]),
                     ],
                 ),
             ],
         ));
     }
 
-    for (name, x, y, incoming, outgoing, resulting_v) in [
-        ("tennis_left_bat_hit", 27, 40, H::Left, H::Right, V::Up),
-        ("tennis_right_bat_hit", 97, 55, H::Right, H::Left, V::Down),
+    for (name, x, y, incoming, outgoing, resulting_v, kind, section) in [
+        (
+            "tennis_left_bat_hit",
+            27,
+            40,
+            H::Left,
+            H::Right,
+            V::Up,
+            BallContact::LeftBat,
+            BatSection::UpperInner,
+        ),
+        (
+            "tennis_right_bat_hit",
+            97,
+            55,
+            H::Right,
+            H::Left,
+            V::Down,
+            BallContact::RightBat,
+            BatSection::LowerOuter,
+        ),
     ] {
+        let observed = Contact {
+            kind,
+            bat_section: Some(section),
+        };
         scripts.push(scenario(
             name,
             (0, 0),
@@ -214,6 +259,8 @@ pub fn scenarios() -> Vec<Scenario> {
                     E::VerticalDirection(resulting_v),
                     E::Angle(Angle::Degrees20),
                     E::Scores(0, 0),
+                    E::Contacts(vec![observed]),
+                    E::GameEvents(vec![GameEvent::BatHit { contact: observed }]),
                 ],
             )],
         ));
@@ -223,6 +270,10 @@ pub fn scenarios() -> Vec<Scenario> {
         ("tennis_left_miss", PlayerSide::Left, (0, 1), 10),
         ("tennis_right_miss", PlayerSide::Right, (1, 0), 108),
     ] {
+        let scorer = match side {
+            PlayerSide::Left => PlayerSide::Right,
+            PlayerSide::Right => PlayerSide::Left,
+        };
         scripts.push(scenario(
             name,
             (0, 0),
@@ -235,6 +286,11 @@ pub fn scenarios() -> Vec<Scenario> {
                         E::BallPosition(Some(point(x, 20))),
                         E::Scores(expected_scores.0, expected_scores.1),
                         E::Phase(Phase::PointScored),
+                        E::Contacts(vec![]),
+                        E::GameEvents(vec![GameEvent::Score {
+                            scorer,
+                            score: ScoreValue::try_from(1).unwrap(),
+                        }]),
                     ],
                 ),
                 expect(
@@ -242,6 +298,7 @@ pub fn scenarios() -> Vec<Scenario> {
                     vec![
                         E::Phase(Phase::WaitingForServe),
                         E::Scores(expected_scores.0, expected_scores.1),
+                        E::GameEvents(vec![]),
                     ],
                 ),
             ],
@@ -267,6 +324,9 @@ pub fn scenarios() -> Vec<Scenario> {
                         E::ServePending(false),
                         E::BallPosition(Some(point(59, 56))),
                         E::HorizontalDirection(H::Left),
+                        E::GameEvents(vec![GameEvent::ServeStarted {
+                            target: PlayerSide::Left,
+                        }]),
                     ],
                 ),
             ],
@@ -284,6 +344,9 @@ pub fn scenarios() -> Vec<Scenario> {
                         E::Phase(Phase::Playing),
                         E::BallPosition(Some(point(59, 56))),
                         E::HorizontalDirection(H::Right),
+                        E::GameEvents(vec![GameEvent::ServeStarted {
+                            target: PlayerSide::Right,
+                        }]),
                     ],
                 ),
             ],
@@ -453,5 +516,60 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
         ),
     ]);
+    scripts.push(scenario(
+        "selector_dispatch",
+        (0, 0),
+        None,
+        vec![
+            event(1, A::SelectGame(ScriptGame::Soccer)),
+            event(2, A::SelectGame(ScriptGame::Squash)),
+            event(3, A::SelectGame(ScriptGame::Practice)),
+            event(4, A::SelectGame(ScriptGame::Tennis)),
+            event(5, drive(Pin::Soccer, PinDrive::Low)),
+            event(6, drive(Pin::Tennis, PinDrive::Open)),
+            event(7, drive(Pin::Soccer, PinDrive::Open)),
+        ],
+        vec![
+            expect(
+                1,
+                vec![
+                    E::GameSelection(Selection::Soccer),
+                    E::InputLevel(Pin::Tennis, PinLevel::High),
+                    E::InputLevel(Pin::Soccer, PinLevel::Low),
+                ],
+            ),
+            expect(
+                2,
+                vec![
+                    E::GameSelection(Selection::Squash),
+                    E::InputLevel(Pin::Squash, PinLevel::Low),
+                ],
+            ),
+            expect(
+                3,
+                vec![
+                    E::GameSelection(Selection::Practice),
+                    E::InputLevel(Pin::Practice, PinLevel::Low),
+                ],
+            ),
+            expect(
+                4,
+                vec![
+                    E::GameSelection(Selection::Tennis),
+                    E::InputLevel(Pin::Tennis, PinLevel::Low),
+                ],
+            ),
+            expect(5, vec![E::GameSelection(Selection::Invalid { mask: 3 })]),
+            expect(6, vec![E::GameSelection(Selection::Soccer)]),
+            expect(
+                7,
+                vec![
+                    E::GameSelection(Selection::None),
+                    E::Contacts(vec![]),
+                    E::GameEvents(vec![]),
+                ],
+            ),
+        ],
+    ));
     scripts
 }

@@ -45,7 +45,7 @@ impl fmt::Display for InvalidPaddlePosition {
 
 impl std::error::Error for InvalidPaddlePosition {}
 
-/// A functional input cannot be applied to the configured Tennis geometry.
+/// A functional input cannot be applied to the configured game geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaddlePositionError {
     GeometryNotConfigured,
@@ -55,7 +55,7 @@ pub enum PaddlePositionError {
 impl fmt::Display for PaddlePositionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::GeometryNotConfigured => write!(f, "no Tennis geometry configured"),
+            Self::GeometryNotConfigured => write!(f, "no compatible game geometry configured"),
             Self::BatTooTall => write!(f, "bat does not fit between the Tennis boundaries"),
         }
     }

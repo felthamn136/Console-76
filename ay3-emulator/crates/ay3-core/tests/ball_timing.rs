@@ -33,6 +33,7 @@ fn pin_7_traverses_fixed_raster_points_at_nominal_speeds() {
             (PinDrive::Low, SLOW_TRAVERSE / 2),
         ] {
             let mut chip = Ay38500::with_clock_profile(variant, ClockProfile::Nominal);
+            chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
             chip.drive(DigitalInputPin::BallSpeed, drive);
             chip.set_tennis_ball_state(ball(
                 variant,
@@ -72,6 +73,7 @@ fn angles_and_directions_advance_in_integer_raster_steps() {
     let variant = ChipVariant::Ay38500;
     for (angle, lines) in [(BallAngle::Degrees20, 9), (BallAngle::Degrees40, 20)] {
         let mut chip = Ay38500::new(variant);
+        chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
         chip.set_tennis_ball_state(ball(
             variant,
             60,
@@ -98,6 +100,7 @@ fn angles_and_directions_advance_in_integer_raster_steps() {
 fn speed_switch_preserves_phase_and_snapshots_capture_resume_state() {
     let variant = ChipVariant::Ay38500_1;
     let mut chip = Ay38500::new(variant);
+    chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
     chip.set_tennis_ball_state(ball(
         variant,
         10,
@@ -180,6 +183,7 @@ fn movement_updates_video_and_does_not_wrap_or_bounce_at_raster_edges() {
     );
     assert_eq!(state.movement_counter(), 20_435);
     let mut chip = Ay38500::new(variant);
+    chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
     chip.set_tennis_ball_state(state).unwrap();
     assert_eq!(chip.video_sample().ball, Some(false));
     assert!(chip.clock().outputs_changed);
@@ -210,6 +214,7 @@ fn invisible_ball_continues_to_move_without_video_output() {
     );
     state.set_visible(false);
     let mut chip = Ay38500::new(variant);
+    chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
     chip.drive(DigitalInputPin::BallSpeed, PinDrive::Low);
     chip.set_tennis_ball_state(state).unwrap();
     chip.run_clocks(10_218);

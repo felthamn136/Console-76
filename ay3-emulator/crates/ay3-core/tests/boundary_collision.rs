@@ -51,6 +51,7 @@ fn chip_with_ball(
     angle: BallAngle,
 ) -> Ay38500 {
     let mut chip = Ay38500::new(variant);
+    chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
     chip.set_provisional_tennis_geometry(geometry(variant))
         .unwrap();
     let mut ball = BallState::new(
