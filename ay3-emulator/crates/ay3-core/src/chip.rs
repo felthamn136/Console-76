@@ -11,8 +11,8 @@ use crate::game::practice::InvalidPracticeBat;
 use crate::game::soccer::{SoccerObjects, SoccerSide};
 use crate::game::squash::InvalidSquashBats;
 use crate::game::{
-    GameObservation, GameState, PracticeState, ResolvedGameSelection, Rifle1State, Rifle2State,
-    SoccerState, SquashState, TennisState,
+    GameEvent, GameObservation, GameState, PracticeState, ResolvedGameSelection, Rifle1State,
+    Rifle2State, SoccerState, SquashState, TennisState,
 };
 use crate::paddle::{NormalisedPaddle, PaddlePositionError};
 use crate::pins::{DigitalInputPin, OutputPin, PaddleInputPin, PinDrive, PinFunction, PinLevel};
@@ -72,6 +72,10 @@ pub struct Ay38500<S = NoTrace> {
     manual_serve_action: PinLevel,
     left_paddle: Option<NormalisedPaddle>,
     right_paddle: Option<NormalisedPaddle>,
+    /// Previous level of Shot (pin 26) for edge detection.
+    shot_previous_level: PinLevel,
+    /// Previous level of Hit (pin 27) for edge detection.
+    hit_previous_level: PinLevel,
     trace_sink: S,
 }
 
@@ -107,6 +111,8 @@ impl<S: TraceSink> Ay38500<S> {
             manual_serve_action: PinLevel::High,
             left_paddle: None,
             right_paddle: None,
+            shot_previous_level: PinLevel::Low,
+            hit_previous_level: PinLevel::Low,
             trace_sink,
         }
     }
@@ -846,6 +852,23 @@ impl<S: TraceSink> Ay38500<S> {
     pub fn clock(&mut self) -> ClockResult {
         let (line_completed, frame_completed) = self.timing.advance();
         self.game_observations.clear();
+
+        // Detect Shot (pin 26) and Hit (pin 27) positive-pulse edges.
+        // TODO(HARDWARE-VERIFY): Minimum accepted pulse widths.
+        let shot_current = self.resolved_input(DigitalInputPin::Shot);
+        if self.shot_previous_level == PinLevel::Low && shot_current == PinLevel::High {
+            self.game_observations
+                .push(GameObservation::Event(GameEvent::Shot));
+        }
+        self.shot_previous_level = shot_current;
+
+        let hit_current = self.resolved_input(DigitalInputPin::Hit);
+        if self.hit_previous_level == PinLevel::Low && hit_current == PinLevel::High {
+            self.game_observations
+                .push(GameObservation::Event(GameEvent::Hit));
+        }
+        self.hit_previous_level = hit_current;
+
         let fast = self.resolved_input(DigitalInputPin::BallSpeed) == PinLevel::Low;
         let four_angles = self.resolved_input(DigitalInputPin::BallAngles) == PinLevel::Low;
         let automatic_serve = self.resolved_input(DigitalInputPin::ManualServe) == PinLevel::Low;

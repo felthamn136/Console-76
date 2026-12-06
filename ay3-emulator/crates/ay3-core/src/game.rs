@@ -128,6 +128,10 @@ pub enum GameEvent {
     ServeStarted {
         target: PlayerSide,
     },
+    /// Pin 26 positive-pulse edge detected.
+    Shot,
+    /// Pin 27 positive-pulse edge detected.
+    Hit,
 }
 
 /// A contact or game event, ordered as it occurred during a clock.
