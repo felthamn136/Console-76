@@ -4,10 +4,13 @@ use ay3_core::chip::Ay38500;
 use ay3_core::config::ChipVariant;
 use ay3_core::game::ball::{BallAngle, BallState, HorizontalDirection, VerticalDirection};
 use ay3_core::game::geometry::{
-    ProvisionalSquashCourtGeometry, ProvisionalTennisGeometry, SquashCourtGeometry, TennisGeometry,
+    GoalGeometry, ProvisionalSoccerGeometry, ProvisionalSquashCourtGeometry,
+    ProvisionalTennisGeometry, SoccerGeometry, SquashCourtGeometry, TennisGeometry, VerticalSpan,
 };
+use ay3_core::game::soccer::{ProvisionalSoccerObject, SoccerSideGeometry};
 use ay3_core::game::{
-    Contact, GameEvent, GameObservation, PracticePhase, ResolvedGameSelection, TennisPhase,
+    Contact, EnabledPlayer, GameEvent, GameObservation, PracticePhase, ResolvedGameSelection,
+    SoccerPhase, SquashPhase, TennisPhase,
 };
 use ay3_core::paddle::NormalisedPaddle;
 use ay3_core::pins::{DigitalInputPin, OutputPin, PaddleInputPin, PinDrive, PinLevel};
@@ -66,6 +69,14 @@ pub enum ExpectedState {
     Phase(TennisPhase),
     #[allow(dead_code)]
     PracticePhase(PracticePhase),
+    #[allow(dead_code)]
+    SquashPhase(SquashPhase),
+    #[allow(dead_code)]
+    SoccerPhase(SoccerPhase),
+    #[allow(dead_code)]
+    SoccerServeTarget(Option<PlayerSide>),
+    #[allow(dead_code)]
+    EnabledPlayer(Option<EnabledPlayer>),
     BallPosition(Option<RasterPoint>),
     HorizontalDirection(HorizontalDirection),
     VerticalDirection(VerticalDirection),
@@ -138,7 +149,7 @@ fn fixture_geometry(variant: ChipVariant) -> Result<TennisGeometry, String> {
     .map_err(|error| error.to_string())
 }
 
-fn fixture_score() -> ScoreGenerator {
+pub(crate) fn fixture_score() -> ScoreGenerator {
     let glyphs = std::array::from_fn(|value| {
         Some(ScoreGlyph::new_provisional(vec![RasterRect {
             left: u8::try_from(value).expect("score glyph index fits in a raster clock"),
@@ -164,45 +175,131 @@ fn fixture_score() -> ScoreGenerator {
     )
 }
 
-fn initial_chip(scenario: &Scenario, practice: bool) -> Result<ScriptChip, String> {
+pub(crate) fn fixture_soccer(variant: ChipVariant) -> Result<SoccerGeometry, String> {
+    let object = |h_clock, top_at_zero, top_at_one| ProvisionalSoccerObject {
+        h_clock,
+        top_at_zero,
+        top_at_one,
+    };
+    let rect = |left, top, width_clocks, height_lines| RasterRect {
+        left,
+        top,
+        width_clocks,
+        height_lines,
+    };
+    let goal = |x| GoalGeometry {
+        upper_post: rect(x, 5, 1, 25),
+        lower_post: rect(x, 80, 1, 32),
+        opening: VerticalSpan {
+            top: 30,
+            bottom: 80,
+        },
+    };
+    SoccerGeometry::new_provisional(
+        variant,
+        ProvisionalSoccerGeometry {
+            top_boundary: rect(10, 5, 101, 2),
+            bottom_boundary: rect(10, 110, 101, 2),
+            centre_line: rect(60, 7, 1, 103),
+            left_goal: goal(10),
+            right_goal: goal(110),
+            left_side: SoccerSideGeometry::new_provisional(
+                variant,
+                object(20, 35, 75),
+                object(85, 35, 75),
+            )
+            .map_err(|error| error.to_string())?,
+            right_side: SoccerSideGeometry::new_provisional(
+                variant,
+                object(100, 35, 75),
+                object(40, 35, 75),
+            )
+            .map_err(|error| error.to_string())?,
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn initial_chip(scenario: &Scenario, fixture: ScriptGame) -> Result<ScriptChip, String> {
     let mut chip = Ay38500::with_trace(scenario.variant, MemoryTrace::default())
         .with_provisional_score(fixture_score());
-    if practice {
-        chip.drive(DigitalInputPin::Practice, PinDrive::Low);
+    if matches!(fixture, ScriptGame::Practice | ScriptGame::Squash) {
+        chip.drive(
+            if fixture == ScriptGame::Practice {
+                DigitalInputPin::Practice
+            } else {
+                DigitalInputPin::Squash
+            },
+            PinDrive::Low,
+        );
         let court = SquashCourtGeometry::new_provisional(
             scenario.variant,
             ProvisionalSquashCourtGeometry {
                 left_wall: RasterRect {
-                    left: 10,
+                    left: if fixture == ScriptGame::Squash {
+                        85
+                    } else {
+                        10
+                    },
                     top: 5,
                     width_clocks: 1,
                     height_lines: 107,
                 },
                 top_boundary: RasterRect {
-                    left: 10,
+                    left: if fixture == ScriptGame::Squash {
+                        85
+                    } else {
+                        10
+                    },
                     top: 5,
-                    width_clocks: 100,
+                    width_clocks: if fixture == ScriptGame::Squash {
+                        25
+                    } else {
+                        100
+                    },
                     height_lines: 2,
                 },
                 bottom_boundary: RasterRect {
-                    left: 10,
+                    left: if fixture == ScriptGame::Squash {
+                        85
+                    } else {
+                        10
+                    },
                     top: 110,
-                    width_clocks: 100,
+                    width_clocks: if fixture == ScriptGame::Squash {
+                        25
+                    } else {
+                        100
+                    },
                     height_lines: 2,
                 },
             },
         )
         .map_err(|error| error.to_string())?;
-        chip.set_provisional_practice_court(court)
+        let bat = |h_clock| {
+            PlayerGenerator::new_provisional(
+                RasterPoint {
+                    h_clock,
+                    v_line: 35,
+                },
+                BatSize::Large,
+            )
+        };
+        if fixture == ScriptGame::Practice {
+            chip.set_provisional_practice_court(court)
+                .map_err(|error| error.to_string())?;
+            chip.set_provisional_practice_bat(bat(100))
+                .map_err(|error| error.to_string())?;
+        } else {
+            chip.set_provisional_squash_court(court)
+                .map_err(|error| error.to_string())?;
+            chip.set_provisional_squash_bats(bat(95), bat(100))
+                .map_err(|error| error.to_string())?;
+        }
+    } else if fixture == ScriptGame::Soccer {
+        chip.drive(DigitalInputPin::Soccer, PinDrive::Low);
+        chip.set_provisional_soccer_geometry(fixture_soccer(scenario.variant)?)
             .map_err(|error| error.to_string())?;
-        chip.set_provisional_practice_bat(PlayerGenerator::new_provisional(
-            RasterPoint {
-                h_clock: 100,
-                v_line: 35,
-            },
-            BatSize::Large,
-        ))
-        .map_err(|error| error.to_string())?;
     } else {
         chip.drive(DigitalInputPin::Tennis, PinDrive::Low);
         chip.set_provisional_tennis_geometry(fixture_geometry(scenario.variant)?)
@@ -219,13 +316,13 @@ fn initial_chip(scenario: &Scenario, practice: bool) -> Result<ScriptChip, Strin
         .map_err(|error| error.to_string())?;
     }
     if let Some(ball) = scenario.initial_ball {
-        if practice {
-            chip.set_practice_ball_state(ball)
-                .map_err(|error| error.to_string())?;
-        } else {
-            chip.set_tennis_ball_state(ball)
-                .map_err(|error| error.to_string())?;
+        match fixture {
+            ScriptGame::Practice => chip.set_practice_ball_state(ball),
+            ScriptGame::Squash => chip.set_squash_ball_state(ball),
+            ScriptGame::Soccer => chip.set_soccer_ball_state(ball),
+            _ => chip.set_tennis_ball_state(ball),
         }
+        .map_err(|error| error.to_string())?;
     }
     Ok(chip)
 }
@@ -234,13 +331,14 @@ fn context(scenario: &Scenario, chip: &ScriptChip, last: Option<ScriptedInputEve
     let timing = chip.timing();
     let raster = timing.raster_position();
     format!(
-        "scenario {}; master clock {}; raster H={} V={}; current game {:?}; game state {:?}; Tennis phase {:?}; last scripted event {:?}",
+        "scenario {}; master clock {}; raster H={} V={}; current game {:?}; game state {:?}; enabled-player {:?}; Tennis phase {:?}; last scripted event {:?}",
         scenario.name,
         timing.master_clock(),
         raster.horizontal_clock(),
         raster.vertical_line(),
         chip.game_selection(),
         chip.game_state(),
+        chip.squash_state().enabled_player(),
         chip.tennis_state().phase(),
         last
     )
@@ -282,13 +380,15 @@ fn apply(chip: &mut ScriptChip, action: TestInputAction) -> Result<(), String> {
     Ok(())
 }
 
-fn check(chip: &ScriptChip, state: &ExpectedState, practice: bool) -> Result<(), String> {
+fn check(chip: &ScriptChip, state: &ExpectedState, fixture: ScriptGame) -> Result<(), String> {
     let game = chip.tennis_state();
     let practice_game = chip.practice_state();
-    let ball = if practice {
-        practice_game.ball()
-    } else {
-        game.ball()
+    let squash_game = chip.squash_state();
+    let ball = match fixture {
+        ScriptGame::Practice => practice_game.ball(),
+        ScriptGame::Squash => squash_game.ball(),
+        ScriptGame::Soccer => chip.soccer_state().ball(),
+        _ => game.ball(),
     };
     macro_rules! compare {
         ($expected:expr, $actual:expr) => {{
@@ -301,18 +401,31 @@ fn check(chip: &ScriptChip, state: &ExpectedState, practice: bool) -> Result<(),
     }
     match state {
         ExpectedState::Scores(left, right) => {
-            let actual = if practice {
-                (
+            let actual = match fixture {
+                ScriptGame::Practice => (
                     practice_game.score().get(),
                     practice_game.right_score().get(),
-                )
-            } else {
-                (game.left_score().get(), game.right_score().get())
+                ),
+                ScriptGame::Squash => (
+                    squash_game.score(PlayerSide::Left).get(),
+                    squash_game.score(PlayerSide::Right).get(),
+                ),
+                ScriptGame::Soccer => (
+                    chip.soccer_state().score(PlayerSide::Left).get(),
+                    chip.soccer_state().score(PlayerSide::Right).get(),
+                ),
+                _ => (game.left_score().get(), game.right_score().get()),
             };
             compare!((*left, *right), actual);
         }
         ExpectedState::Phase(phase) => compare!(*phase, game.phase()),
         ExpectedState::PracticePhase(phase) => compare!(*phase, practice_game.phase()),
+        ExpectedState::SquashPhase(phase) => compare!(*phase, squash_game.phase()),
+        ExpectedState::SoccerPhase(phase) => compare!(*phase, chip.soccer_state().phase()),
+        ExpectedState::SoccerServeTarget(side) => {
+            compare!(*side, chip.soccer_state().serve_target())
+        }
+        ExpectedState::EnabledPlayer(player) => compare!(*player, squash_game.enabled_player()),
         ExpectedState::BallPosition(position) => {
             compare!(*position, ball.map(|ball| ball.position()))
         }
@@ -329,17 +442,20 @@ fn check(chip: &ScriptChip, state: &ExpectedState, practice: bool) -> Result<(),
         }
         ExpectedState::ServePending(pending) => compare!(
             *pending,
-            if practice {
-                practice_game.manual_serve_pending()
-            } else {
-                game.manual_serve_pending()
+            match fixture {
+                ScriptGame::Practice => practice_game.manual_serve_pending(),
+                ScriptGame::Squash => squash_game.manual_serve_pending(),
+                ScriptGame::Soccer => chip.soccer_state().manual_serve_pending(),
+                _ => game.manual_serve_pending(),
             }
         ),
         ExpectedState::BatBounds(side, bounds) => {
-            let actual = if practice && *side == PlayerSide::Right {
-                practice_game.bat().map(|bat| bat.bounds())
-            } else {
-                game.geometry().map(|geometry| geometry.bat(*side).bounds())
+            let actual = match fixture {
+                ScriptGame::Practice if *side == PlayerSide::Right => {
+                    practice_game.bat().map(|bat| bat.bounds())
+                }
+                ScriptGame::Squash => squash_game.bat(*side).map(|bat| bat.bounds()),
+                _ => game.geometry().map(|geometry| geometry.bat(*side).bounds()),
             };
             compare!(Some(*bounds), actual);
         }
@@ -407,15 +523,25 @@ fn check(chip: &ScriptChip, state: &ExpectedState, practice: bool) -> Result<(),
 /// Contact and game-event expectations inspect the clock just completed at T;
 /// they are empty at T=0 and after any clock with no such observations.
 pub fn run(scenario: &Scenario) -> Result<ScriptChip, String> {
-    run_with_fixture(scenario, false)
+    run_with_fixture(scenario, ScriptGame::Tennis)
 }
 
 #[allow(dead_code)]
 pub fn run_practice(scenario: &Scenario) -> Result<ScriptChip, String> {
-    run_with_fixture(scenario, true)
+    run_with_fixture(scenario, ScriptGame::Practice)
 }
 
-fn run_with_fixture(scenario: &Scenario, practice: bool) -> Result<ScriptChip, String> {
+#[allow(dead_code)]
+pub fn run_squash(scenario: &Scenario) -> Result<ScriptChip, String> {
+    run_with_fixture(scenario, ScriptGame::Squash)
+}
+
+#[allow(dead_code)]
+pub fn run_soccer(scenario: &Scenario) -> Result<ScriptChip, String> {
+    run_with_fixture(scenario, ScriptGame::Soccer)
+}
+
+fn run_with_fixture(scenario: &Scenario, fixture: ScriptGame) -> Result<ScriptChip, String> {
     if scenario
         .events
         .windows(2)
@@ -450,7 +576,7 @@ fn run_with_fixture(scenario: &Scenario, practice: bool) -> Result<ScriptChip, S
             scenario.name, scenario.end_clock
         ));
     }
-    let mut chip = initial_chip(scenario, practice)
+    let mut chip = initial_chip(scenario, fixture)
         .map_err(|error| format!("scenario {}: initial state: {error}", scenario.name))?;
     let (mut event_index, mut expectation_index) = (0, 0);
     let mut last = None;
@@ -483,7 +609,7 @@ fn run_with_fixture(scenario: &Scenario, practice: bool) -> Result<ScriptChip, S
             .filter(|expectation| expectation.clock == next)
         {
             for state in &expectation.states {
-                check(&chip, state, practice)
+                check(&chip, state, fixture)
                     .map_err(|error| format!("{}; {error}", context(scenario, &chip, last)))?;
             }
             expectation_index += 1;

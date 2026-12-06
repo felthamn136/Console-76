@@ -4,7 +4,8 @@ use ay3_core::game::ball::{BallAngle, BallState, HorizontalDirection, VerticalDi
 use ay3_core::game::geometry::{
     InvalidSquashCourtGeometry, ProvisionalSquashCourtGeometry, SquashCourtGeometry,
 };
-use ay3_core::game::{GameState, ResolvedGameSelection, SquashState};
+use ay3_core::game::squash::InvalidSquashBats;
+use ay3_core::game::{EnabledPlayer, GameState, ResolvedGameSelection, SquashPhase, SquashState};
 use ay3_core::paddle::NormalisedPaddle;
 use ay3_core::pins::{DigitalInputPin, PaddleInputPin, PinDrive};
 use ay3_core::timing::RasterPosition;
@@ -67,12 +68,15 @@ fn score_fixture() -> ScoreGenerator {
 }
 
 #[test]
-fn squash_state_keeps_player_unknown_and_fixtures_static() {
+fn squash_state_waits_for_bats_and_resets_to_documented_first_player() {
     for variant in [ChipVariant::Ay38500, ChipVariant::Ay38500_1] {
         let mut chip = Ay38500::new(variant).with_provisional_score(score_fixture());
         assert_eq!(chip.squash_state(), &SquashState::new());
         assert_eq!(chip.squash_state(), &SquashState::default());
-        assert_eq!(chip.squash_state().enabled_player(), None);
+        assert_eq!(
+            chip.squash_state().enabled_player(),
+            Some(EnabledPlayer::Right)
+        );
         assert_eq!(chip.squash_state().paddle(PlayerSide::Left), None);
         assert_eq!(chip.squash_state().paddle(PlayerSide::Right), None);
         assert_eq!(
@@ -119,14 +123,16 @@ fn squash_state_keeps_player_unknown_and_fixtures_static() {
             DigitalInputPin::BallSpeed,
             DigitalInputPin::BatSize,
             DigitalInputPin::BallAngles,
-            DigitalInputPin::Reset,
         ] {
             chip.drive(pin, PinDrive::Low);
         }
         chip.drive_manual_serve_action(PinDrive::Low);
         chip.run_clocks(40_000);
         assert_eq!(chip.squash_state(), &expected);
-        assert_eq!(chip.squash_state().enabled_player(), None);
+        assert_eq!(
+            chip.squash_state().enabled_player(),
+            Some(EnabledPlayer::Right)
+        );
         assert!(chip.game_observations().is_empty());
         assert_eq!(chip.input_drive(DigitalInputPin::Squash), PinDrive::Low);
 
@@ -138,6 +144,22 @@ fn squash_state_keeps_player_unknown_and_fixtures_static() {
         chip.run_clocks(10);
         chip.drive(DigitalInputPin::Practice, PinDrive::Open);
         assert_eq!(chip.squash_state(), &expected);
+
+        chip.drive(DigitalInputPin::Reset, PinDrive::Low);
+        assert_eq!(
+            chip.squash_state().enabled_player(),
+            Some(EnabledPlayer::Right)
+        );
+        assert_eq!(chip.squash_state().phase(), SquashPhase::WaitingForServe);
+        assert_eq!(chip.squash_state().ball(), None);
+        assert_eq!(
+            chip.squash_state().score(PlayerSide::Left),
+            ScoreValue::ZERO
+        );
+        assert_eq!(
+            chip.squash_state().score(PlayerSide::Right),
+            ScoreValue::ZERO
+        );
     }
 }
 
@@ -219,4 +241,69 @@ fn squash_court_rejects_variant_mismatch_without_mutation() {
     let before = shorter.clone();
     assert!(shorter.set_squash_ball_state(off_raster).is_err());
     assert_eq!(shorter, before);
+}
+
+#[test]
+fn squash_bats_validate_atomically_and_follow_both_paddles_and_size() {
+    let variant = ChipVariant::Ay38500;
+    let mut chip = Ay38500::new(variant);
+    let bat = |x| {
+        PlayerGenerator::new_provisional(
+            RasterPoint {
+                h_clock: x,
+                v_line: 20,
+            },
+            BatSize::Large,
+        )
+    };
+    assert_eq!(
+        chip.set_provisional_squash_bats(bat(80), bat(90)),
+        Err(InvalidSquashBats::CourtNotConfigured)
+    );
+    chip.set_provisional_squash_court(court(variant)).unwrap();
+    chip.set_paddle_position(PaddleInputPin::LeftBat, NormalisedPaddle::new(0.0).unwrap())
+        .unwrap();
+    chip.set_paddle_position(
+        PaddleInputPin::RightBat,
+        NormalisedPaddle::new(1.0).unwrap(),
+    )
+    .unwrap();
+    chip.set_provisional_squash_bats(bat(80), bat(90)).unwrap();
+    assert_eq!(
+        chip.squash_state()
+            .bat(PlayerSide::Left)
+            .unwrap()
+            .bounds()
+            .top,
+        6
+    );
+    assert_eq!(
+        chip.squash_state()
+            .bat(PlayerSide::Right)
+            .unwrap()
+            .bounds()
+            .top,
+        72
+    );
+    let before = chip.clone();
+    for (left, right, expected) in [
+        (bat(90), bat(80), InvalidSquashBats::BatOrder),
+        (bat(9), bat(90), InvalidSquashBats::BatTravel),
+        (bat(80), bat(100), InvalidSquashBats::BatOutsideCourt),
+    ] {
+        assert_eq!(chip.set_provisional_squash_bats(left, right), Err(expected));
+        assert_eq!(chip, before);
+    }
+    chip.drive(DigitalInputPin::BatSize, PinDrive::Low);
+    let left = chip.squash_state().bat(PlayerSide::Left).unwrap();
+    let right = chip.squash_state().bat(PlayerSide::Right).unwrap();
+    assert_eq!((left.bounds().top, left.bounds().height_lines), (6, 14));
+    assert_eq!((right.bounds().top, right.bounds().height_lines), (86, 14));
+    chip.run_clocks(6 * 128 + 80);
+    assert_eq!(chip.video_sample().left_player, Some(true));
+    let replaced = chip.with_provisional_field(FieldGenerator::new_provisional(vec![]));
+    assert!(replaced.squash_state().court().is_none());
+    assert!(replaced.squash_state().bat(PlayerSide::Left).is_none());
+    assert_eq!(replaced.video_sample().left_player, Some(false));
+    assert_eq!(replaced.video_sample().right_player, Some(false));
 }

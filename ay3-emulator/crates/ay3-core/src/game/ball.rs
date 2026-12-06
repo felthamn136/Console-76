@@ -1,8 +1,9 @@
 //! Shared ball state and game-specific contacts in hardware raster coordinates.
 
 use crate::config::ChipVariant;
-use crate::game::geometry::{SquashCourtGeometry, TennisGeometry};
-use crate::game::{BallContact, Contact, GameEvent, GameObservation};
+use crate::game::geometry::{SoccerGeometry, SquashCourtGeometry, TennisGeometry};
+use crate::game::soccer::SoccerObjects;
+use crate::game::{BallContact, Contact, EnabledPlayer, GameEvent, GameObservation};
 use crate::timing::RasterPosition;
 use crate::video::geometry::{RasterPoint, RasterRect, BALL_SIZE};
 use crate::video::player::{PlayerGenerator, PlayerSide};
@@ -281,25 +282,7 @@ impl BallState {
         let (previous, next) = self.advance_horizontal(variant);
         match self.horizontal_direction {
             HorizontalDirection::Left => {
-                let wall = court.left_wall();
-                let face = u32::from(wall.left) + u32::from(wall.width_clocks);
-                let ball_top = u32::from(self.position.v_line);
-                let overlaps = ball_top < u32::from(wall.top) + u32::from(wall.height_lines)
-                    && ball_top + u32::from(BALL_SIZE.height_lines) > u32::from(wall.top);
-                if overlaps && u32::from(previous) >= face && u32::from(next) <= face {
-                    if u32::from(next) < face {
-                        self.position.h_clock = previous;
-                    }
-                    self.horizontal_direction = HorizontalDirection::Right;
-                    let contact = Contact {
-                        kind: BallContact::LeftWall,
-                        bat_section: None,
-                    };
-                    observations.push(GameObservation::Contact(contact));
-                    observations.push(GameObservation::Event(GameEvent::WallReflection {
-                        contact,
-                    }));
-                }
+                self.reflect_left_wall(court, previous, next, observations);
             }
             HorizontalDirection::Right => {
                 let bounds = bat.bounds();
@@ -329,6 +312,317 @@ impl BallState {
             observations,
         );
         false
+    }
+
+    fn reflect_left_wall(
+        &mut self,
+        court: &SquashCourtGeometry,
+        previous: u8,
+        next: u8,
+        observations: &mut Vec<GameObservation>,
+    ) {
+        let wall = court.left_wall();
+        let face = u32::from(wall.left) + u32::from(wall.width_clocks);
+        let ball_top = u32::from(self.position.v_line);
+        let overlaps = ball_top < u32::from(wall.top) + u32::from(wall.height_lines)
+            && ball_top + u32::from(BALL_SIZE.height_lines) > u32::from(wall.top);
+        if overlaps && u32::from(previous) >= face && u32::from(next) <= face {
+            if u32::from(next) < face {
+                self.position.h_clock = previous;
+            }
+            self.horizontal_direction = HorizontalDirection::Right;
+            let contact = Contact {
+                kind: BallContact::LeftWall,
+                bat_section: None,
+            };
+            observations.push(GameObservation::Contact(contact));
+            observations.push(GameObservation::Event(GameEvent::WallReflection {
+                contact,
+            }));
+        }
+    }
+
+    /// Returns the enabled player who missed, if any.
+    pub(crate) fn clock_squash(
+        &mut self,
+        variant: ChipVariant,
+        fast: bool,
+        four_angles: bool,
+        court: &SquashCourtGeometry,
+        bats: [PlayerGenerator; 2],
+        enabled: &mut Option<EnabledPlayer>,
+        interactions: BallInteractions,
+        observations: &mut Vec<GameObservation>,
+    ) -> Option<EnabledPlayer> {
+        if !self.advance_movement(fast) {
+            return None;
+        }
+        let (previous, next) = self.advance_horizontal(variant);
+        match self.horizontal_direction {
+            HorizontalDirection::Left => {
+                self.reflect_left_wall(court, previous, next, observations);
+            }
+            HorizontalDirection::Right => {
+                if interactions.bat_hits {
+                    for (player, side, bat) in [
+                        (EnabledPlayer::Left, PlayerSide::Left, bats[0]),
+                        (EnabledPlayer::Right, PlayerSide::Right, bats[1]),
+                    ] {
+                        if let Some((contact, penetrates)) =
+                            self.bat_contact(bat.bounds(), Self::bat_kind(side), previous, next)
+                        {
+                            if *enabled == Some(player) {
+                                self.apply_bat_hit(
+                                    contact,
+                                    penetrates,
+                                    previous,
+                                    four_angles,
+                                    observations,
+                                );
+                                let next_player = match player {
+                                    EnabledPlayer::Left => EnabledPlayer::Right,
+                                    EnabledPlayer::Right => EnabledPlayer::Left,
+                                };
+                                *enabled = Some(next_player);
+                                observations.push(GameObservation::Event(
+                                    GameEvent::PlayerEnabled {
+                                        player: next_player,
+                                    },
+                                ));
+                                break;
+                            }
+                            // TODO(HARDWARE-VERIFY): A disabled bat is provisionally
+                            // transparent; its visible contact is still reported.
+                            observations.push(GameObservation::Contact(contact));
+                            observations.push(GameObservation::Event(
+                                GameEvent::BatContactIgnored {
+                                    contact,
+                                    enabled_player: *enabled,
+                                },
+                            ));
+                        }
+                    }
+                }
+                if interactions.scoring && self.horizontal_direction == HorizontalDirection::Right {
+                    if let Some(player) = *enabled {
+                        let bat = match player {
+                            EnabledPlayer::Left => bats[0],
+                            EnabledPlayer::Right => bats[1],
+                        };
+                        // TODO(HARDWARE-VERIFY): Use the enabled visible bat face
+                        // as the provisional miss plane.
+                        if u32::from(next) + u32::from(BALL_SIZE.width_clocks)
+                            >= u32::from(bat.bounds().left)
+                        {
+                            return Some(player);
+                        }
+                    }
+                }
+            }
+        }
+        self.advance_vertical(
+            variant,
+            Some((court.top_boundary(), court.bottom_boundary())),
+            observations,
+        );
+        None
+    }
+
+    pub(crate) fn clock_soccer(
+        &mut self,
+        variant: ChipVariant,
+        fast: bool,
+        four_angles: bool,
+        geometry: &SoccerGeometry,
+        left: Option<SoccerObjects>,
+        right: Option<SoccerObjects>,
+        interactions: BallInteractions,
+        observations: &mut Vec<GameObservation>,
+    ) -> Option<PlayerSide> {
+        if !self.advance_movement(fast) {
+            return None;
+        }
+        let (previous, next) = self.advance_horizontal(variant);
+        let direction = self.horizontal_direction;
+        // TODO(HARDWARE-VERIFY): Simultaneous overlapping objects are resolved
+        // in this order; goalkeeper contact is restricted to the field-facing
+        // side. Forwards can intercept either direction.
+        if interactions.bat_hits {
+            match direction {
+                HorizontalDirection::Left => {
+                    if !self.try_soccer_forward(
+                        left.map(|side| side.forward),
+                        BallContact::LeftForward,
+                        previous,
+                        next,
+                        four_angles,
+                        observations,
+                    ) && !self.try_soccer_forward(
+                        right.map(|side| side.forward),
+                        BallContact::RightForward,
+                        previous,
+                        next,
+                        four_angles,
+                        observations,
+                    ) {
+                        self.try_soccer_goalkeeper(
+                            left.map(|side| side.goalkeeper),
+                            BallContact::LeftGoalkeeper,
+                            previous,
+                            next,
+                            four_angles,
+                            observations,
+                        );
+                    }
+                }
+                HorizontalDirection::Right => {
+                    if !self.try_soccer_forward(
+                        right.map(|side| side.forward),
+                        BallContact::RightForward,
+                        previous,
+                        next,
+                        four_angles,
+                        observations,
+                    ) && !self.try_soccer_forward(
+                        left.map(|side| side.forward),
+                        BallContact::LeftForward,
+                        previous,
+                        next,
+                        four_angles,
+                        observations,
+                    ) {
+                        self.try_soccer_goalkeeper(
+                            right.map(|side| side.goalkeeper),
+                            BallContact::RightGoalkeeper,
+                            previous,
+                            next,
+                            four_angles,
+                            observations,
+                        );
+                    }
+                }
+            }
+        }
+        if interactions.scoring && self.horizontal_direction == direction {
+            if let Some(goal) =
+                self.soccer_end_contact(geometry, direction, previous, next, observations)
+            {
+                return Some(goal);
+            }
+        }
+        self.advance_vertical(
+            variant,
+            Some((geometry.top_boundary(), geometry.bottom_boundary())),
+            observations,
+        );
+        None
+    }
+
+    fn soccer_end_contact(
+        &self,
+        geometry: &SoccerGeometry,
+        direction: HorizontalDirection,
+        previous: u8,
+        next: u8,
+        observations: &mut Vec<GameObservation>,
+    ) -> Option<PlayerSide> {
+        let side = match direction {
+            HorizontalDirection::Left => PlayerSide::Left,
+            HorizontalDirection::Right => PlayerSide::Right,
+        };
+        let goal = geometry.goal(side);
+        let post = goal.upper_post;
+        let crossed = match direction {
+            HorizontalDirection::Left => {
+                let face = u32::from(post.left) + u32::from(post.width_clocks);
+                u32::from(previous) > face && u32::from(next) <= face
+            }
+            HorizontalDirection::Right => {
+                let face = u32::from(post.left);
+                u32::from(previous) + u32::from(BALL_SIZE.width_clocks) < face
+                    && u32::from(next) + u32::from(BALL_SIZE.width_clocks) >= face
+            }
+        };
+        if !crossed {
+            return None;
+        }
+        let regions = goal.detect_end_regions(RasterRect {
+            left: post.left,
+            top: self.position.v_line,
+            width_clocks: BALL_SIZE.width_clocks,
+            height_lines: BALL_SIZE.height_lines,
+        });
+        // TODO(HARDWARE-VERIFY): Require the entire visible ball to fit in the
+        // opening at the leading-edge crossing, before the vertical step.
+        let inside = regions.opening
+            && u32::from(self.position.v_line) >= u32::from(goal.opening.top)
+            && u32::from(self.position.v_line) + u32::from(BALL_SIZE.height_lines)
+                <= u32::from(goal.opening.bottom);
+        if inside {
+            observations.push(GameObservation::Contact(Contact {
+                kind: match side {
+                    PlayerSide::Left => BallContact::LeftGoal,
+                    PlayerSide::Right => BallContact::RightGoal,
+                },
+                bat_section: None,
+            }));
+            return Some(side);
+        }
+        if regions.upper_post || regions.lower_post {
+            // TODO(HARDWARE-VERIFY): The response to a non-goal end contact
+            // is unknown; report it without inventing a reflection.
+            observations.push(GameObservation::Contact(Contact {
+                kind: match side {
+                    PlayerSide::Left => BallContact::LeftEndBoundary,
+                    PlayerSide::Right => BallContact::RightEndBoundary,
+                },
+                bat_section: None,
+            }));
+        }
+        None
+    }
+
+    fn try_soccer_goalkeeper(
+        &mut self,
+        goalkeeper: Option<PlayerGenerator>,
+        kind: BallContact,
+        previous: u8,
+        next: u8,
+        four_angles: bool,
+        observations: &mut Vec<GameObservation>,
+    ) -> bool {
+        let Some((contact, penetrates)) =
+            goalkeeper.and_then(|player| self.bat_contact(player.bounds(), kind, previous, next))
+        else {
+            return false;
+        };
+        // TODO(HARDWARE-VERIFY): Goalkeeper sections use the provisional bat rebound.
+        self.apply_player_rebound(contact, penetrates, previous, four_angles);
+        observations.push(GameObservation::Contact(contact));
+        observations.push(GameObservation::Event(GameEvent::GoalkeeperHit { contact }));
+        true
+    }
+
+    fn try_soccer_forward(
+        &mut self,
+        forward: Option<PlayerGenerator>,
+        kind: BallContact,
+        previous: u8,
+        next: u8,
+        four_angles: bool,
+        observations: &mut Vec<GameObservation>,
+    ) -> bool {
+        let Some((contact, penetrates)) =
+            forward.and_then(|player| self.bat_contact(player.bounds(), kind, previous, next))
+        else {
+            return false;
+        };
+        // TODO(HARDWARE-VERIFY): Forward rebound angles and bidirectional
+        // interception use the provisional visible-bat response.
+        self.apply_player_rebound(contact, penetrates, previous, four_angles);
+        observations.push(GameObservation::Contact(contact));
+        observations.push(GameObservation::Event(GameEvent::ForwardHit { contact }));
+        true
     }
 
     fn step_horizontal(
@@ -375,6 +669,30 @@ impl BallState {
         four_angles: bool,
         observations: &mut Vec<GameObservation>,
     ) -> bool {
+        if let Some((contact, penetrates)) =
+            self.bat_contact(bat, Self::bat_kind(side), previous, next)
+        {
+            self.apply_bat_hit(contact, penetrates, previous, four_angles, observations);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn bat_kind(side: PlayerSide) -> BallContact {
+        match side {
+            PlayerSide::Left => BallContact::LeftBat,
+            PlayerSide::Right => BallContact::RightBat,
+        }
+    }
+
+    fn bat_contact(
+        &self,
+        bat: RasterRect,
+        kind: BallContact,
+        previous: u8,
+        next: u8,
+    ) -> Option<(Contact, bool)> {
         let ball_top = u32::from(self.position.v_line);
         let bat_top = u32::from(bat.top);
         let overlaps_vertically = ball_top < bat_top + u32::from(bat.height_lines)
@@ -398,27 +716,44 @@ impl BallState {
             }
         };
         if !overlaps_vertically || !reached_face {
-            return false;
+            return None;
         }
-        if next_penetrates {
+        let contact = Contact {
+            kind,
+            bat_section: Some(BatSection::at_ball(bat, self.position.v_line)),
+        };
+        Some((contact, next_penetrates))
+    }
+
+    fn apply_bat_hit(
+        &mut self,
+        contact: Contact,
+        penetrates: bool,
+        previous: u8,
+        four_angles: bool,
+        observations: &mut Vec<GameObservation>,
+    ) {
+        self.apply_player_rebound(contact, penetrates, previous, four_angles);
+        observations.push(GameObservation::Contact(contact));
+        observations.push(GameObservation::Event(GameEvent::BatHit { contact }));
+    }
+
+    fn apply_player_rebound(
+        &mut self,
+        contact: Contact,
+        penetrates: bool,
+        previous: u8,
+        four_angles: bool,
+    ) {
+        if penetrates {
             self.position.h_clock = previous;
         }
         self.horizontal_direction = match self.horizontal_direction {
             HorizontalDirection::Left => HorizontalDirection::Right,
             HorizontalDirection::Right => HorizontalDirection::Left,
         };
-        let section = BatSection::at_ball(bat, self.position.v_line);
+        let section = contact.bat_section.expect("bat contact has a section");
         (self.vertical_direction, self.angle) = section.rebound(four_angles);
-        let contact = Contact {
-            kind: match side {
-                PlayerSide::Left => BallContact::LeftBat,
-                PlayerSide::Right => BallContact::RightBat,
-            },
-            bat_section: Some(section),
-        };
-        observations.push(GameObservation::Contact(contact));
-        observations.push(GameObservation::Event(GameEvent::BatHit { contact }));
-        true
     }
 
     fn step_vertical(

@@ -15,6 +15,9 @@ pub mod geometry;
 /// Independent Practice gameplay state.
 pub mod practice;
 
+/// Independent Soccer state and side views.
+pub mod soccer;
+
 /// Independent Squash state.
 pub mod squash;
 
@@ -23,7 +26,8 @@ use ball::{
 };
 use geometry::TennisGeometry;
 pub use practice::{PracticePhase, PracticeState};
-pub use squash::{EnabledPlayer, SquashState};
+pub use soccer::{SoccerPhase, SoccerState};
+pub use squash::{EnabledPlayer, SquashPhase, SquashState};
 
 /// Resolution of the four active-low ball-game selector inputs.
 ///
@@ -38,10 +42,6 @@ pub enum ResolvedGameSelection {
     None,
     Invalid { mask: u8 },
 }
-
-/// Soccer gameplay is not implemented yet.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct SoccerState;
 
 /// A read-only view of the uniquely selected game's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +66,8 @@ pub enum BallContact {
     RightForward,
     LeftGoal,
     RightGoal,
+    LeftEndBoundary,
+    RightEndBoundary,
 }
 
 /// An actual ball contact, including the struck section when applicable.
@@ -86,6 +88,15 @@ pub enum GameEvent {
     },
     BatHit {
         contact: Contact,
+    },
+    /// A visible Squash bat was touched while its player was not enabled.
+    BatContactIgnored {
+        contact: Contact,
+        enabled_player: Option<EnabledPlayer>,
+    },
+    /// A valid Squash hit transferred eligibility to the other player.
+    PlayerEnabled {
+        player: EnabledPlayer,
     },
     GoalkeeperHit {
         contact: Contact,

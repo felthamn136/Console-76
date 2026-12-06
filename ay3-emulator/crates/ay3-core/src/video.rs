@@ -103,6 +103,8 @@ pub(crate) struct VideoGenerators {
     field: Option<FieldGenerator>,
     right_bat: Option<PlayerGenerator>,
     left_bat: Option<PlayerGenerator>,
+    right_forward: Option<PlayerGenerator>,
+    left_forward: Option<PlayerGenerator>,
     ball_geometry: Option<BallGenerator>,
     score: Option<ScoreGenerator>,
 }
@@ -117,6 +119,8 @@ impl VideoGenerators {
             field: None,
             right_bat: None,
             left_bat: None,
+            right_forward: None,
+            left_forward: None,
             ball_geometry: None,
             score: None,
         }
@@ -183,10 +187,36 @@ impl VideoGenerators {
         match side {
             PlayerSide::Left => {
                 self.left_bat = Some(player);
+                self.left_forward = None;
                 self.left_player.set_active(active);
             }
             PlayerSide::Right => {
                 self.right_bat = Some(player);
+                self.right_forward = None;
+                self.right_player.set_active(active);
+            }
+        }
+    }
+
+    pub(crate) fn set_soccer_players(
+        &mut self,
+        side: PlayerSide,
+        goalkeeper: PlayerGenerator,
+        forward: PlayerGenerator,
+        raster: RasterPosition,
+    ) {
+        // TODO(HARDWARE-VERIFY): Both objects provisionally share their
+        // participant's player-video output.
+        let active = goalkeeper.output(raster) || forward.output(raster);
+        match side {
+            PlayerSide::Left => {
+                self.left_bat = Some(goalkeeper);
+                self.left_forward = Some(forward);
+                self.left_player.set_active(active);
+            }
+            PlayerSide::Right => {
+                self.right_bat = Some(goalkeeper);
+                self.right_forward = Some(forward);
                 self.right_player.set_active(active);
             }
         }
@@ -196,10 +226,12 @@ impl VideoGenerators {
         match side {
             PlayerSide::Left => {
                 self.left_bat = None;
+                self.left_forward = None;
                 self.left_player.set_active(false);
             }
             PlayerSide::Right => {
                 self.right_bat = None;
+                self.right_forward = None;
                 self.right_player.set_active(false);
             }
         }
@@ -226,10 +258,20 @@ impl VideoGenerators {
             changed |= self.update_score_and_field(raster);
         }
         if let Some(player) = &self.left_bat {
-            changed |= self.left_player.set_active(player.output(raster));
+            changed |= self.left_player.set_active(
+                player.output(raster)
+                    || self
+                        .left_forward
+                        .is_some_and(|forward| forward.output(raster)),
+            );
         }
         if let Some(player) = &self.right_bat {
-            changed |= self.right_player.set_active(player.output(raster));
+            changed |= self.right_player.set_active(
+                player.output(raster)
+                    || self
+                        .right_forward
+                        .is_some_and(|forward| forward.output(raster)),
+            );
         }
         if let Some(ball) = &self.ball_geometry {
             changed |= self.ball.set_active(ball.output(raster));

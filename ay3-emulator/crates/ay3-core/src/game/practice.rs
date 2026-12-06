@@ -1,12 +1,12 @@
 //! Practice gameplay using a provisional three-sided court.
 
 use super::ball::{BallAngle, BallInteractions, BallState, HorizontalDirection, VerticalDirection};
-use super::geometry::SquashCourtGeometry;
+use super::geometry::{CourtBatError, SquashCourtGeometry};
 use super::{GameEvent, GameObservation};
 use crate::config::ChipVariant;
 use crate::paddle::NormalisedPaddle;
 use crate::timing::RasterPosition;
-use crate::video::geometry::{BALL_SIZE, LARGE_BAT_SIZE};
+use crate::video::geometry::BALL_SIZE;
 use crate::video::player::{BatSize, PlayerGenerator, PlayerSide};
 use crate::video::score::ScoreValue;
 use core::fmt;
@@ -130,32 +130,11 @@ impl PracticeState {
             .court
             .as_ref()
             .ok_or(InvalidPracticeBat::CourtNotConfigured)?;
-        let top = court.top_boundary();
-        let bottom = court.bottom_boundary();
-        let wall = court.left_wall();
-        let inner_top = top.top + top.height_lines;
-        let height = bottom.top - inner_top;
-        let wall_right = u32::from(wall.left) + u32::from(wall.width_clocks);
-        let bat_x = u32::from(bat.bounds().left);
-        let boundary_right = [top, bottom]
-            .into_iter()
-            .map(|line| u32::from(line.left) + u32::from(line.width_clocks))
-            .min()
-            .expect("two boundaries");
-        if height < LARGE_BAT_SIZE.height_lines
-            || bat_x < wall_right + u32::from(BALL_SIZE.width_clocks)
-        {
-            return Err(InvalidPracticeBat::BatTravel);
-        }
-        if bat_x + u32::from(LARGE_BAT_SIZE.width_clocks) > boundary_right {
-            return Err(InvalidPracticeBat::BatOutsideCourt);
-        }
-        let travel = height - size.dimensions().height_lines;
-        let top = match self.paddle {
-            Some(position) => inner_top + position.raster_offset(travel),
-            None => bat.bounds().top.clamp(inner_top, inner_top + travel),
-        };
-        let bat = bat.with_size(size).with_vertical_position(top);
+        court.validate_bat(bat).map_err(|error| match error {
+            CourtBatError::Outside => InvalidPracticeBat::BatOutsideCourt,
+            CourtBatError::Travel => InvalidPracticeBat::BatTravel,
+        })?;
+        let bat = court.position_bat(bat.with_size(size), self.paddle);
         self.bat = Some(bat);
         Ok(bat)
     }
@@ -163,10 +142,7 @@ impl PracticeState {
     pub(crate) fn set_paddle(&mut self, position: NormalisedPaddle) -> Option<PlayerGenerator> {
         let court = self.court.as_ref()?;
         let bat = self.bat?;
-        let top = court.top_boundary();
-        let inner_top = top.top + top.height_lines;
-        let travel = court.bottom_boundary().top - inner_top - bat.bounds().height_lines;
-        let bat = bat.with_vertical_position(inner_top + position.raster_offset(travel));
+        let bat = court.position_bat(bat, Some(position));
         self.paddle = Some(position);
         self.bat = Some(bat);
         Some(bat)

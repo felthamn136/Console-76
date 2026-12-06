@@ -4,9 +4,12 @@ use crate::config::{ChipVariant, ClockProfile};
 use crate::diagnostics::CoreSnapshot;
 use crate::game::ball::BallState;
 use crate::game::geometry::{
-    InvalidSquashCourtGeometry, InvalidTennisGeometry, SquashCourtGeometry, TennisGeometry,
+    InvalidSoccerGeometry, InvalidSquashCourtGeometry, InvalidTennisGeometry, SoccerGeometry,
+    SquashCourtGeometry, TennisGeometry,
 };
 use crate::game::practice::InvalidPracticeBat;
+use crate::game::soccer::{SoccerObjects, SoccerSide};
+use crate::game::squash::InvalidSquashBats;
 use crate::game::{
     GameObservation, GameState, PracticeState, ResolvedGameSelection, SoccerState, SquashState,
     TennisState,
@@ -91,7 +94,7 @@ impl<S: TraceSink> Ay38500<S> {
             tennis: TennisState::new(),
             practice: PracticeState::new(),
             squash: SquashState::new(),
-            soccer: SoccerState,
+            soccer: SoccerState::new(),
             game_observations: Vec::new(),
             manual_serve_action: PinLevel::High,
             left_paddle: None,
@@ -138,6 +141,20 @@ impl<S: TraceSink> Ay38500<S> {
         &self.squash
     }
 
+    /// Returns the Soccer state, regardless of the current selection.
+    pub const fn soccer_state(&self) -> &SoccerState {
+        &self.soccer
+    }
+
+    /// Views one shared paddle as a Soccer participant's single input.
+    pub fn soccer_side(&self, side: PlayerSide) -> SoccerSide<'_> {
+        let paddle = match side {
+            PlayerSide::Left => &self.left_paddle,
+            PlayerSide::Right => &self.right_paddle,
+        };
+        SoccerSide::new(side, paddle, self.bat_size(), self.timing.variant())
+    }
+
     /// Resolves active-low pins 20 through 23 without changing their drives.
     pub fn game_selection(&self) -> ResolvedGameSelection {
         let pins = [
@@ -181,9 +198,14 @@ impl<S: TraceSink> Ay38500<S> {
     ///
     /// No default field positions or electrical output polarity are assumed.
     pub fn with_provisional_field(mut self, field: FieldGenerator) -> Self {
+        if self.squash.bat(PlayerSide::Left).is_some() || self.soccer.geometry().is_some() {
+            self.video.clear_game_player(PlayerSide::Left);
+            self.video.clear_game_player(PlayerSide::Right);
+        }
         self.tennis.set_geometry(None);
         self.practice.set_court(None);
         self.squash.set_court(None);
+        self.soccer.set_geometry(None);
         self.video
             .set_provisional_field(field, self.timing.raster_position());
         self
@@ -193,7 +215,13 @@ impl<S: TraceSink> Ay38500<S> {
     ///
     /// Player positions and electrical output polarity are not yet verified.
     pub fn with_provisional_player(mut self, side: PlayerSide, player: PlayerGenerator) -> Self {
+        if self.soccer.geometry().is_some() {
+            self.soccer.set_geometry(None);
+            self.video.clear_game_player(PlayerSide::Left);
+            self.video.clear_game_player(PlayerSide::Right);
+        }
         self.tennis.set_geometry(None);
+        self.squash.clear_bats();
         if side == PlayerSide::Right {
             self.practice.clear_bat();
         }
@@ -226,6 +254,7 @@ impl<S: TraceSink> Ay38500<S> {
         }
         self.practice.set_court(None);
         self.squash.set_court(None);
+        self.soccer.set_geometry(None);
         self.tennis.set_geometry(Some(geometry));
         self.video
             .set_game_scores(self.tennis.left_score(), self.tennis.right_score(), raster);
@@ -234,8 +263,8 @@ impl<S: TraceSink> Ay38500<S> {
 
     /// Installs a provisional Practice court and its field video fixture.
     ///
-    /// Replacing the field clears Tennis and Squash geometry and any prior
-    /// Practice bat. A later independent field, Tennis or Squash fixture
+    /// Replacing the field clears Tennis, Soccer and Squash geometry and any
+    /// prior Practice bat. A later independent field, Tennis, Soccer or Squash fixture
     /// clears this court.
     pub fn set_provisional_practice_court(
         &mut self,
@@ -244,7 +273,10 @@ impl<S: TraceSink> Ay38500<S> {
         if court.variant() != self.timing.variant() {
             return Err(InvalidSquashCourtGeometry::VariantMismatch);
         }
-        if self.practice.bat().is_some() || self.tennis.geometry().is_some() {
+        if self.squash.bat(PlayerSide::Left).is_some() || self.soccer.geometry().is_some() {
+            self.video.clear_game_player(PlayerSide::Left);
+            self.video.clear_game_player(PlayerSide::Right);
+        } else if self.practice.bat().is_some() || self.tennis.geometry().is_some() {
             self.video.clear_game_player(PlayerSide::Right);
         }
         self.video
@@ -252,6 +284,7 @@ impl<S: TraceSink> Ay38500<S> {
         self.tennis.set_geometry(None);
         self.practice.set_court(Some(court));
         self.squash.set_court(None);
+        self.soccer.set_geometry(None);
         self.video.set_game_scores(
             self.practice.score(),
             self.practice.right_score(),
@@ -262,9 +295,9 @@ impl<S: TraceSink> Ay38500<S> {
 
     /// Installs a provisional Squash court and the same field video fixture.
     ///
-    /// Replacing the field clears Tennis and Practice geometry. This configures
-    /// no Squash gameplay, reset or player sequencing. A later independent
-    /// field, Tennis or Practice fixture clears this court.
+    /// Replacing the field clears Tennis, Soccer and Practice geometry and any
+    /// prior Squash bats. A later independent field, Tennis, Soccer or Practice fixture
+    /// clears this court.
     pub fn set_provisional_squash_court(
         &mut self,
         court: SquashCourtGeometry,
@@ -272,7 +305,10 @@ impl<S: TraceSink> Ay38500<S> {
         if court.variant() != self.timing.variant() {
             return Err(InvalidSquashCourtGeometry::VariantMismatch);
         }
-        if self.practice.bat().is_some() || self.tennis.geometry().is_some() {
+        if self.squash.bat(PlayerSide::Left).is_some() || self.soccer.geometry().is_some() {
+            self.video.clear_game_player(PlayerSide::Left);
+            self.video.clear_game_player(PlayerSide::Right);
+        } else if self.practice.bat().is_some() || self.tennis.geometry().is_some() {
             self.video.clear_game_player(PlayerSide::Right);
         }
         self.video
@@ -280,6 +316,7 @@ impl<S: TraceSink> Ay38500<S> {
         self.tennis.set_geometry(None);
         self.practice.set_court(None);
         self.squash.set_court(Some(court));
+        self.soccer.set_geometry(None);
         if let Some(position) = self.left_paddle {
             self.squash.set_paddle(PlayerSide::Left, position);
         }
@@ -291,6 +328,78 @@ impl<S: TraceSink> Ay38500<S> {
             self.squash.score(PlayerSide::Right),
             self.timing.raster_position(),
         );
+        Ok(())
+    }
+
+    /// Installs provisional Soccer field and goal geometry.
+    ///
+    /// The field generator uses the same post rectangles as the geometry.
+    /// Previous game geometry and player video fixtures are cleared. Available
+    /// paddle inputs generate the same objects for video and collisions.
+    pub fn set_provisional_soccer_geometry(
+        &mut self,
+        geometry: SoccerGeometry,
+    ) -> Result<(), InvalidSoccerGeometry> {
+        if geometry.variant() != self.timing.variant() {
+            return Err(InvalidSoccerGeometry::VariantMismatch);
+        }
+        self.video.clear_game_player(PlayerSide::Left);
+        self.video.clear_game_player(PlayerSide::Right);
+        self.video
+            .set_provisional_field(geometry.field().clone(), self.timing.raster_position());
+        self.tennis.set_geometry(None);
+        self.practice.set_court(None);
+        self.squash.set_court(None);
+        self.soccer.set_geometry(Some(geometry));
+        self.update_soccer_players();
+        self.video.set_game_scores(
+            self.soccer.score(PlayerSide::Left),
+            self.soccer.score(PlayerSide::Right),
+            self.timing.raster_position(),
+        );
+        Ok(())
+    }
+
+    fn soccer_objects(&self, side: PlayerSide) -> Option<SoccerObjects> {
+        self.soccer.geometry().and_then(|geometry| {
+            geometry
+                .side_objects(self.soccer_side(side))
+                .expect("installed Soccer geometry matches the chip variant")
+        })
+    }
+
+    fn update_soccer_players(&mut self) {
+        if self.soccer.geometry().is_none() {
+            return;
+        }
+        for side in [PlayerSide::Left, PlayerSide::Right] {
+            if let Some(objects) = self.soccer_objects(side) {
+                self.video.set_soccer_players(
+                    side,
+                    objects.goalkeeper,
+                    objects.forward,
+                    self.timing.raster_position(),
+                );
+            } else {
+                self.video.clear_game_player(side);
+            }
+        }
+    }
+
+    /// Installs both provisional Squash bats for video and collision.
+    ///
+    /// The left player's bat must be left of the right player's bat. The
+    /// supplied positions are fixtures, not verified hardware geometry.
+    pub fn set_provisional_squash_bats(
+        &mut self,
+        left: PlayerGenerator,
+        right: PlayerGenerator,
+    ) -> Result<(), InvalidSquashBats> {
+        let bats = self.squash.set_bats([left, right], self.bat_size())?;
+        for (side, bat) in [PlayerSide::Left, PlayerSide::Right].into_iter().zip(bats) {
+            self.video
+                .set_provisional_player(side, bat, self.timing.raster_position());
+        }
         Ok(())
     }
 
@@ -321,8 +430,10 @@ impl<S: TraceSink> Ay38500<S> {
     /// nearest-line rounding (halfway values round downward on the screen).
     /// This updates video at the current raster position without a clock; it
     /// does not model voltage or RC timing on the corresponding physical pin.
-    /// For a configured Squash court, inputs are stored without positioning a
-    /// bat; Squash player geometry and gameplay are not implemented yet.
+    /// For a configured Squash court, inputs are stored even before bats are
+    /// supplied and position the corresponding bat once configured. Soccer
+    /// accepts the same two inputs when uniquely selected even without any
+    /// configured game geometry. Existing configured fixtures still respond.
     pub fn set_paddle_position(
         &mut self,
         pin: PaddleInputPin,
@@ -341,7 +452,10 @@ impl<S: TraceSink> Ay38500<S> {
                     .ok_or(PaddlePositionError::GeometryNotConfigured)?,
             )
         } else if self.squash.court().is_some() {
-            self.squash.set_paddle(side, position);
+            self.squash.set_paddle(side, position)
+        } else if self.soccer.geometry().is_some()
+            || self.game_selection() == ResolvedGameSelection::Soccer
+        {
             None
         } else {
             return Err(PaddlePositionError::GeometryNotConfigured);
@@ -354,6 +468,7 @@ impl<S: TraceSink> Ay38500<S> {
             self.video
                 .set_provisional_player(side, player, self.timing.raster_position());
         }
+        self.update_soccer_players();
         Ok(())
     }
 
@@ -364,6 +479,7 @@ impl<S: TraceSink> Ay38500<S> {
         self.tennis.set_ball(None);
         self.practice.set_ball(None);
         self.squash.set_ball(None);
+        self.soccer.set_ball(None);
         self.video
             .set_provisional_ball(ball, self.timing.raster_position());
         self
@@ -401,9 +517,7 @@ impl<S: TraceSink> Ay38500<S> {
         Ok(())
     }
 
-    /// Installs a static Squash ball fixture checked against the raster.
-    ///
-    /// Squash clocks do not move the ball or perform collisions yet.
+    /// Installs a game-controlled Squash ball checked against the raster.
     pub fn set_squash_ball_state(&mut self, state: BallState) -> Result<(), InvalidRasterPosition> {
         let position = state.position();
         RasterPosition::new(self.timing.variant(), position.h_clock, position.v_line)?;
@@ -412,6 +526,19 @@ impl<S: TraceSink> Ay38500<S> {
             self.timing.raster_position(),
         );
         self.squash.set_ball(Some(state));
+        Ok(())
+    }
+
+    /// Installs a Soccer ball fixture checked against the raster.
+    /// Movement and contacts require installed Soccer geometry.
+    pub fn set_soccer_ball_state(&mut self, state: BallState) -> Result<(), InvalidRasterPosition> {
+        let position = state.position();
+        RasterPosition::new(self.timing.variant(), position.h_clock, position.v_line)?;
+        self.video.set_provisional_ball(
+            BallGenerator::from_state(state),
+            self.timing.raster_position(),
+        );
+        self.soccer.set_ball(Some(state));
         Ok(())
     }
 
@@ -437,6 +564,12 @@ impl<S: TraceSink> Ay38500<S> {
                 self.squash.score(PlayerSide::Right),
                 self.timing.raster_position(),
             );
+        } else if self.soccer.geometry().is_some() {
+            self.video.set_game_scores(
+                self.soccer.score(PlayerSide::Left),
+                self.soccer.score(PlayerSide::Right),
+                self.timing.raster_position(),
+            );
         }
         self
     }
@@ -447,7 +580,7 @@ impl<S: TraceSink> Ay38500<S> {
     /// geometry installed, this also sets the corresponding game score.
     /// Practice provisionally counts misses on the left score only; its right
     /// score can be set for display but does not affect gameplay. Squash
-    /// scores are fixtures and do not implement scoring or game-end rules.
+    /// scoring and game-end rules are provisional.
     pub fn set_score(
         &mut self,
         side: PlayerSide,
@@ -461,6 +594,8 @@ impl<S: TraceSink> Ay38500<S> {
             self.practice.set_score(side, value);
         } else if self.squash.court().is_some() {
             self.squash.set_score(side, value);
+        } else if self.soccer.geometry().is_some() {
+            self.soccer.set_score(side, value);
         }
         Ok(())
     }
@@ -483,6 +618,8 @@ impl<S: TraceSink> Ay38500<S> {
             match self.game_selection() {
                 ResolvedGameSelection::Tennis => self.tennis.request_manual_serve(),
                 ResolvedGameSelection::Practice => self.practice.request_manual_serve(),
+                ResolvedGameSelection::Squash => self.squash.request_manual_serve(),
+                ResolvedGameSelection::Soccer => self.soccer.request_manual_serve(),
                 _ => {}
             }
         }
@@ -514,6 +651,11 @@ impl<S: TraceSink> Ay38500<S> {
             tennis_serve_target: self.tennis.serve_target(),
             practice: self.practice.clone(),
             squash: self.squash.clone(),
+            soccer: self.soccer.clone(),
+            paddle_inputs: [
+                (PaddleInputPin::LeftBat, self.left_paddle),
+                (PaddleInputPin::RightBat, self.right_paddle),
+            ],
             manual_serve_action: self.manual_serve_action,
             manual_serve_pending: self.tennis.manual_serve_pending(),
             resolved_inputs: DigitalInputPin::ALL.map(|pin| (pin, self.resolved_input(pin))),
@@ -537,7 +679,7 @@ impl<S: TraceSink> Ay38500<S> {
     /// Ball Speed changes retain the current movement phase.
     /// Ball Angles changes apply on the next bat hit.
     /// Pin 8 selects automatic (low) or manual (open/high) serving.
-    /// A falling edge on pin 25 resets selected Tennis or Practice once per pulse.
+    /// A falling edge on pin 25 resets the selected ball game once per pulse.
     pub fn drive(&mut self, pin: DigitalInputPin, drive: PinDrive) {
         let previous_state = self.resolved_input(pin);
         self.input_drives[pin.index()] = drive;
@@ -552,6 +694,13 @@ impl<S: TraceSink> Ay38500<S> {
                         self.timing.raster_position(),
                     );
                 }
+                if let Some(bats) = self.squash.resize_bats(self.bat_size()) {
+                    for (side, bat) in [PlayerSide::Left, PlayerSide::Right].into_iter().zip(bats) {
+                        self.video
+                            .set_provisional_player(side, bat, self.timing.raster_position());
+                    }
+                }
+                self.update_soccer_players();
             }
             if pin == DigitalInputPin::Reset && new_state == PinLevel::Low {
                 match self.game_selection() {
@@ -579,6 +728,34 @@ impl<S: TraceSink> Ay38500<S> {
                             self.video.set_game_scores(
                                 self.practice.score(),
                                 self.practice.right_score(),
+                                self.timing.raster_position(),
+                            );
+                        }
+                    }
+                    ResolvedGameSelection::Squash => {
+                        let had_game_ball = self.squash.ball().is_some();
+                        self.squash.reset_for_new_game();
+                        if had_game_ball {
+                            self.video.clear_game_ball();
+                        }
+                        if self.squash.court().is_some() {
+                            self.video.set_game_scores(
+                                self.squash.score(PlayerSide::Left),
+                                self.squash.score(PlayerSide::Right),
+                                self.timing.raster_position(),
+                            );
+                        }
+                    }
+                    ResolvedGameSelection::Soccer => {
+                        let had_game_ball = self.soccer.ball().is_some();
+                        self.soccer.reset_for_new_game();
+                        if had_game_ball {
+                            self.video.clear_game_ball();
+                        }
+                        if self.soccer.geometry().is_some() {
+                            self.video.set_game_scores(
+                                self.soccer.score(PlayerSide::Left),
+                                self.soccer.score(PlayerSide::Right),
                                 self.timing.raster_position(),
                             );
                         }
@@ -694,10 +871,47 @@ impl<S: TraceSink> Ay38500<S> {
                     }
                 }
             }
-            ResolvedGameSelection::Soccer
-            | ResolvedGameSelection::Squash
-            | ResolvedGameSelection::None
-            | ResolvedGameSelection::Invalid { .. } => {}
+            ResolvedGameSelection::Squash => {
+                if let Some((ball, scored)) = self.squash.clock_ball(
+                    self.timing.variant(),
+                    fast,
+                    four_angles,
+                    automatic_serve,
+                    &mut self.game_observations,
+                ) {
+                    self.video.update_ball(BallGenerator::from_state(ball));
+                    if scored {
+                        outputs_changed |= self.video.set_game_scores(
+                            self.squash.score(PlayerSide::Left),
+                            self.squash.score(PlayerSide::Right),
+                            self.timing.raster_position(),
+                        );
+                    }
+                }
+            }
+            ResolvedGameSelection::Soccer => {
+                let left = self.soccer_objects(PlayerSide::Left);
+                let right = self.soccer_objects(PlayerSide::Right);
+                if let Some((ball, scored)) = self.soccer.clock_ball(
+                    self.timing.variant(),
+                    fast,
+                    four_angles,
+                    automatic_serve,
+                    left,
+                    right,
+                    &mut self.game_observations,
+                ) {
+                    self.video.update_ball(BallGenerator::from_state(ball));
+                    if scored {
+                        outputs_changed |= self.video.set_game_scores(
+                            self.soccer.score(PlayerSide::Left),
+                            self.soccer.score(PlayerSide::Right),
+                            self.timing.raster_position(),
+                        );
+                    }
+                }
+            }
+            ResolvedGameSelection::None | ResolvedGameSelection::Invalid { .. } => {}
         }
         let position = self.timing.raster_position();
         for &observation in &self.game_observations {

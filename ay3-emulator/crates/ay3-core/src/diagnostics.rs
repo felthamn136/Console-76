@@ -3,9 +3,10 @@
 use crate::config::{ChipVariant, ClockProfile};
 use crate::game::ball::BallState;
 use crate::game::{
-    GameObservation, PracticeState, ResolvedGameSelection, SquashState, TennisPhase,
+    GameObservation, PracticeState, ResolvedGameSelection, SoccerState, SquashState, TennisPhase,
 };
-use crate::pins::{DigitalInputPin, OutputPin, PinDrive, PinLevel};
+use crate::paddle::NormalisedPaddle;
+use crate::pins::{DigitalInputPin, OutputPin, PaddleInputPin, PinDrive, PinLevel};
 use crate::video::player::PlayerSide;
 
 /// A point-in-time view of available hardware state.
@@ -33,8 +34,12 @@ pub struct CoreSnapshot {
     pub tennis_serve_target: Option<PlayerSide>,
     /// Complete Practice state, including ball, phase, score and fixture.
     pub practice: PracticeState,
-    /// Squash state, including its unresolved enabled player and fixtures.
+    /// Squash state, including its enabled player and fixtures.
     pub squash: SquashState,
+    /// Soccer state, including ball, phase, scores and fixtures.
+    pub soccer: SoccerState,
+    /// The two shared functional paddle inputs.
+    pub paddle_inputs: [(PaddleInputPin, Option<NormalisedPaddle>); 2],
     /// Functional serve-action level and any accepted, unprocessed edge.
     pub manual_serve_action: PinLevel,
     pub manual_serve_pending: bool,
