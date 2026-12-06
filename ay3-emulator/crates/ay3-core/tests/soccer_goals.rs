@@ -10,7 +10,7 @@ use ay3_core::game::ball::{
 use ay3_core::game::{BallContact, Contact, GameEvent, GameObservation, SoccerPhase as Phase};
 use ay3_core::pins::{DigitalInputPin as Pin, PinDrive};
 use ay3_core::timing::RasterPosition;
-use ay3_core::video::geometry::RasterPoint;
+use ay3_core::video::geometry::{RasterPoint, BALL_SIZE};
 use ay3_core::video::player::PlayerSide as Side;
 use ay3_core::video::score::ScoreValue;
 use tennis_script::{
@@ -164,10 +164,22 @@ fn goal_scenarios() -> Vec<Scenario> {
                             kind: BallContact::LeftEndBoundary,
                             bat_section: None,
                         }]),
-                        E::GameEvents(vec![]),
+                        E::GameEvents(vec![GameEvent::BoundaryReflection {
+                            contact: Contact {
+                                kind: BallContact::LeftEndBoundary,
+                                bat_section: None,
+                            },
+                        }]),
                         E::Scores(0, 0),
                         E::SoccerPhase(Phase::Playing),
-                        E::HorizontalDirection(H::Left),
+                        E::SoccerServeTarget(None),
+                        E::ServePending(false),
+                        E::BallPosition(Some(RasterPoint {
+                            h_clock: 11,
+                            v_line: 29,
+                        })),
+                        E::HorizontalDirection(H::Right),
+                        E::VerticalDirection(V::Down),
                     ],
                 ),
                 expect(
@@ -176,7 +188,12 @@ fn goal_scenarios() -> Vec<Scenario> {
                         E::Contacts(vec![]),
                         E::GameEvents(vec![]),
                         E::Scores(0, 0),
-                        E::HorizontalDirection(H::Left),
+                        E::SoccerPhase(Phase::Playing),
+                        E::BallPosition(Some(RasterPoint {
+                            h_clock: 12,
+                            v_line: 29,
+                        })),
+                        E::HorizontalDirection(H::Right),
                     ],
                 ),
             ],
@@ -344,19 +361,21 @@ fn soccer_opening_and_post_edges_are_distinct_on_both_ends() {
             let states = if is_goal {
                 goal_states(side, 1)
             } else {
+                let contact = Contact {
+                    kind: match side {
+                        Side::Left => BallContact::LeftEndBoundary,
+                        Side::Right => BallContact::RightEndBoundary,
+                    },
+                    bat_section: None,
+                };
                 vec![
-                    E::Contacts(vec![Contact {
-                        kind: match side {
-                            Side::Left => BallContact::LeftEndBoundary,
-                            Side::Right => BallContact::RightEndBoundary,
-                        },
-                        bat_section: None,
-                    }]),
-                    E::GameEvents(vec![]),
+                    E::Contacts(vec![contact]),
+                    E::GameEvents(vec![GameEvent::BoundaryReflection { contact }]),
                     E::Scores(0, 0),
+                    E::SoccerPhase(Phase::Playing),
                     E::HorizontalDirection(match side {
-                        Side::Left => H::Left,
-                        Side::Right => H::Right,
+                        Side::Left => H::Right,
+                        Side::Right => H::Left,
                     }),
                 ]
             };
@@ -368,6 +387,106 @@ fn soccer_opening_and_post_edges_are_distinct_on_both_ends() {
                 vec![expect(1, states)],
             );
             run_soccer(&scenario).unwrap_or_else(|error| panic!("side={side:?} y={y}: {error}"));
+        }
+    }
+}
+
+#[test]
+fn soccer_post_reflection_and_goal_opening_edges_replay_deterministically() {
+    for variant in [ChipVariant::Ay38500, ChipVariant::Ay38500_1] {
+        let geometry = tennis_script::fixture_soccer(variant).unwrap();
+        for side in [Side::Left, Side::Right] {
+            let goal = geometry.goal(side);
+            let opening = goal.opening;
+            let x = match side {
+                Side::Left => {
+                    u8::try_from(u16::from(goal.upper_post.left) + goal.upper_post.width_clocks + 1)
+                        .unwrap()
+                }
+                Side::Right => {
+                    u8::try_from(u16::from(goal.upper_post.left) - BALL_SIZE.width_clocks - 1)
+                        .unwrap()
+                }
+            };
+            let direction = match side {
+                Side::Left => H::Left,
+                Side::Right => H::Right,
+            };
+            for (y, is_goal) in [
+                (opening.top - 1, false),
+                (opening.top, true),
+                (opening.bottom - BALL_SIZE.height_lines, true),
+                (opening.bottom - BALL_SIZE.height_lines + 1, false),
+            ] {
+                let mut initial_ball = BallState::new(
+                    RasterPosition::new(variant, x, y).unwrap(),
+                    direction,
+                    V::Down,
+                    BallAngle::Degrees20,
+                );
+                initial_ball.set_movement_counter(20_435).unwrap();
+                let states = if is_goal {
+                    goal_states(side, 1)
+                } else {
+                    let contact = Contact {
+                        kind: match side {
+                            Side::Left => BallContact::LeftEndBoundary,
+                            Side::Right => BallContact::RightEndBoundary,
+                        },
+                        bat_section: None,
+                    };
+                    vec![
+                        E::Contacts(vec![contact]),
+                        E::GameEvents(vec![GameEvent::BoundaryReflection { contact }]),
+                        E::Scores(3, 4),
+                        E::SoccerPhase(Phase::Playing),
+                        E::SoccerServeTarget(None),
+                        E::ServePending(false),
+                        E::HorizontalDirection(match side {
+                            Side::Left => H::Right,
+                            Side::Right => H::Left,
+                        }),
+                        E::VerticalDirection(V::Down),
+                    ]
+                };
+                let mut expectations = vec![expect(1, states)];
+                if !is_goal {
+                    expectations.push(expect(
+                        20_437,
+                        vec![
+                            E::Contacts(vec![]),
+                            E::GameEvents(vec![]),
+                            E::Scores(3, 4),
+                            E::SoccerPhase(Phase::Playing),
+                            E::SoccerServeTarget(None),
+                            E::ServePending(false),
+                            E::BallPosition(Some(RasterPoint {
+                                h_clock: x,
+                                v_line: y,
+                            })),
+                        ],
+                    ));
+                }
+                let mut scenario = script(
+                    "soccer_boundary_aperture_replay",
+                    initial_ball,
+                    if is_goal { (0, 0) } else { (3, 4) },
+                    vec![],
+                    expectations,
+                );
+                scenario.variant = variant;
+                let first =
+                    run_soccer(&scenario).unwrap_or_else(|error| panic!("{side:?} y={y}: {error}"));
+                let second =
+                    run_soccer(&scenario).unwrap_or_else(|error| panic!("{side:?} y={y}: {error}"));
+                assert_eq!(first, second, "{variant:?} {side:?} y={y}: state");
+                assert_eq!(
+                    first.trace_sink().game_events(),
+                    second.trace_sink().game_events(),
+                    "{variant:?} {side:?} y={y}: trace"
+                );
+                assert_eq!(first.video_sample(), second.video_sample());
+            }
         }
     }
 }

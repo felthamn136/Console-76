@@ -519,7 +519,7 @@ impl BallState {
     }
 
     fn soccer_end_contact(
-        &self,
+        &mut self,
         geometry: &SoccerGeometry,
         direction: HorizontalDirection,
         previous: u8,
@@ -569,14 +569,22 @@ impl BallState {
             return Some(side);
         }
         if regions.upper_post || regions.lower_post {
-            // TODO(HARDWARE-VERIFY): The response to a non-goal end contact
-            // is unknown; report it without inventing a reflection.
-            observations.push(GameObservation::Contact(Contact {
+            // TODO(HARDWARE-VERIFY): The precise post rebound and collision
+            // ordering are not yet verified against hardware.
+            self.horizontal_direction = match direction {
+                HorizontalDirection::Left => HorizontalDirection::Right,
+                HorizontalDirection::Right => HorizontalDirection::Left,
+            };
+            let contact = Contact {
                 kind: match side {
                     PlayerSide::Left => BallContact::LeftEndBoundary,
                     PlayerSide::Right => BallContact::RightEndBoundary,
                 },
                 bat_section: None,
+            };
+            observations.push(GameObservation::Contact(contact));
+            observations.push(GameObservation::Event(GameEvent::BoundaryReflection {
+                contact,
             }));
         }
         None

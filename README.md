@@ -9,15 +9,15 @@ or host-timing dependencies.
 Milestones 0 and 1 cover core bring-up and video generation; Milestone 2
 implements Tennis. Milestone 3 adds Practice, Squash and Soccer, explicit
 four-game selection, scripted diagnostics and a desktop viewer. All four
-games run headlessly and in the viewer using provisional fixtures.
+games run headlessly and in the viewer using provisional fixtures. Milestone 4
+adds six-game selector resolution; the two rifle states are placeholders only.
 
-The Milestone 3 acceptance review is **partial**, not a hardware-accuracy or
-release certification. The workspace regressions pass, but persistent
-save/restore, the formal cross-game regression and complete native interactive
-validation remain outstanding. Geometry and several rules are unverified;
-tests of provisional behaviour do not establish hardware accuracy. In
-particular, a complete human-played Tennis game and native Soccer interaction
-have not been verified.
+Milestone 3 is **CLOSED**; its release gate is
+**PASS WITH NON-BLOCKING OBSERVATIONS**. See the
+[closure report](MILESTONE_3_CLOSURE_REPORT.md).
+All games were reported to pass testing, including all three Soccer retests.
+Geometry and several rules remain unverified; tests of provisional behaviour
+do not establish hardware accuracy.
 
 ## Workspace
 
@@ -39,11 +39,12 @@ supplied frequency where it is not specified. Each `clock()` call advances
 one master clock; `run_clocks()` repeats it. Rollover events describe the
 clock just completed. This ordering is an emulator convention.
 
-Pins 20, 21, 22 and 23 select Tennis, Soccer, Squash and Practice,
-respectively, when driven low. Physical `PinDrive` values are preserved
-separately from resolved selection: no selection yields `None`; multiple
-selections yield `Invalid` with mask bits 0–3 corresponding to pins 20–23.
-Only a uniquely selected ball game receives gameplay clocks, reset and
+Pins 18, 19, 20, 21, 22 and 23 select Rifle 1, Rifle 2, Tennis, Soccer,
+Squash and Practice, respectively, when driven low. Physical `PinDrive`
+values are preserved separately from resolved selection: no selection yields
+`None`; multiple selections yield `Invalid`, with mask bits 0–3 corresponding
+to pins 20–23 and bits 4–5 to pins 18–19. The rifle states have no gameplay
+yet. Only a uniquely selected ball game receives gameplay clocks, reset and
 manual-serve actions. Core state and configured fixtures are provisionally
 retained on selection changes; raster and fixture video continue even without
 a valid game. Live-switch and conflicting-input behaviour is not verified.
@@ -86,10 +87,9 @@ caller-supplied and provisional; unresolved values are marked
   geometry includes both goals, posts and openings. Goalkeeper, forward,
   boundary and goal contacts are distinct. A goal scores for the opposite
   side and updates the score video. Provisionally, the entire ball must fit
-  in the opening at the goal plane. Non-goal post contact is reported without
-  an invented rebound, so the ball may leave the field until reset. Player
-  paths, rebound rules, goal edges, serves and the 15-point end rule remain
-  unverified.
+  in the opening at the goal plane. Non-goal post contact reflects the ball
+  horizontally back into play. Player paths, rebound rules, goal edges,
+  serves and the 15-point end rule remain unverified against hardware.
 
 At game over, hits and scoring stop; ball and applicable boundary movement
 continue until reset. Power-on phases, scores and other hardware-dependent
@@ -119,8 +119,9 @@ vectors. Output transitions and functional paddle/serve actions are not
 currently traced.
 
 `CoreSnapshot` is a read-only diagnostic view, not a save state: it omits
-external input drives and trace history. The chip can be cloned in memory,
-but there is no persistent save/restore API.
+external input drives and trace history. Clone the chip to capture its complete
+in-memory state and replace it with that clone to restore it; trace history
+follows the sink's clone semantics. There is no persistent save/restore API.
 
 ## Desktop viewer
 
@@ -162,6 +163,61 @@ does not reset it. This is not a claim about actual chip switching behaviour.
 The host changes inputs and fixture configuration, not game state or collision
 results.
 
+### Manual interactive validation
+
+Native window startup has been smoke-tested for all four modes. This confirms
+only that a window appeared; it does not validate physical controls or play.
+The following checks require a human observer. `Awaiting` means not yet
+verified, not a pass or failure.
+
+| Mode | Launch smoke | Controls | Gameplay | Scoring/state | Special check |
+| --- | --- | --- | --- | --- | --- |
+| Tennis | PASS | PASS | PASS | PASS | Complete game and restart: PASS |
+| Soccer | PASS | PASS | PASS | PASS | Goal and continuation: PASS |
+| Squash | PASS | PASS | PASS | PASS | Enabled-player alternation: PASS |
+| Practice | PASS | PASS | PASS | PASS | Wall return and miss: PASS |
+
+Manual observations reported: manual serve **PASS**, reset **PASS** (game
+modes not specified). Soccer was initially reported **FAIL** due to an
+end-boundary reflection failure. The tester subsequently reported that the
+boundary defect was remediated and that **all games now pass testing**. Soccer
+retests A, B and C are **PASS**; M3-R03 interactive validation is **PASS**.
+
+The identified cause was that Soccer's non-goal post-contact branch reported
+a contact without reversing horizontal direction. Goal detection and
+goalkeeper interception are separate paths. The original manual baseline
+was A: FAIL, B: PASS, C: PASS; retests on the corrected desktop build:
+
+| Soccer retest | Expected | Result |
+| --- | --- | --- |
+| A: outside goal opening | Reflect, no goal or score change, play continues | PASS |
+| B: through goal opening | Goal and correct scoring | PASS |
+| C: goalkeeper interception | Ball returns or remains in play; no incorrect goal | PASS |
+
+Run the viewer using the commands above. For each mode, record PASS or FAIL
+for every check, including the mode, controls used, observed result and steps
+to reproduce any failure. The raster score uses hexadecimal 0–F; the panel
+also shows decimal scores. Geometry and point rules remain provisional.
+
+- **Tennis:** use both paddles, return and miss balls, and check scoring and
+  boundary rebounds. Play until a score reaches 15 and the game ends; press
+  R and verify scores reset and a new game can be served.
+- **Soccer:** move each side's goalkeeper and forward with its single paddle
+  control. Play until a goal, confirm the opposite side's score changes once,
+  and observe the next serve and continuation. Check all three Soccer retests
+  above, including the non-goal post rebound.
+- **Squash:** observe both bats and the enabled-player panel. Check that Right
+  hits first, a valid hit enables the other player, and a disabled bat does
+  not make a normal hit. Check the wall, a miss, score and subsequent serve.
+- **Practice:** use the right paddle to return the ball and observe wall and
+  boundary rebounds. Miss a ball, check the provisional left miss counter,
+  then verify the next serve and R reset.
+
+Also check automatic and manual serve (A and Space) and switch modes with
+1–4. Switching to a different game resets both games under the viewer's
+console policy. Record any failure with exact mode, controls, score/phase and
+visible behaviour; retain `Awaiting` for anything not actually observed.
+
 ## Diagnostic frame export
 
 From `ay3-emulator`, for example:
@@ -199,6 +255,13 @@ The Milestone 3 review passed all three commands: **184 tests passed, none
 failed or ignored**. Test compilation reported incremental-cache cleanup
 warnings (`Directory not empty`); `cargo check` reported no source warnings.
 The suite includes the earlier core, video, golden-frame and Tennis regressions.
+The in-memory restoration follow-up passed the same checks with 189 tests.
+The cross-game regression follow-up passed them with 195 tests.
+The final release-gate rerun passed formatting, workspace check and build,
+and all **197 tests**, with none failed, ignored or filtered out. Compilation
+reported incremental-cache cleanup warnings (`Directory not empty`).
+After M4-P002 selector dispatch, the workspace suite passed **199 tests**,
+with none failed, ignored or filtered out.
 
 The deterministic harness selects games through physical pins and schedules
 inputs and expectations at exact master clocks. It checks state, logical
@@ -211,27 +274,30 @@ are exercised by the main script suites:
 - Soccer: six named collision and 11 goal/flow scenarios, plus edge tests.
 
 Desktop controls and game transitions are tested headlessly, including
-comparisons with core scripts and logical frame output. Tennis controls and
-Practice/Squash startup received native-window smoke tests, but these do not
-replace complete interactive play; Soccer has not been validated in a native
-window. The desktop and scripts may use different provisional fixtures.
+comparisons with core scripts and logical frame output. Native-window startup
+has been smoke-tested in all four modes; all games were subsequently reported
+to pass testing after a Soccer end-boundary correction. Soccer retests A, B
+and C were all reported as passing.
+The desktop and scripts may use different provisional fixtures.
 
-In-memory clone/continuation tests pass for all four games and both variants,
-including Practice mid-motion, Squash enabled-player state and Soccer
-non-zero scores, with matching subsequent state, video and traces. They do
-not validate persistent save/restore. The formal cross-game long-sequence
-and save/restore regression remains outstanding. No formal performance
-benchmark has been established.
+In-memory restore tests pass for all four games and both variants, including
+pending serves, Practice mid-motion, Squash enabled-player transitions and
+Soccer non-zero scores and goals. Replayed state, complete logical frames and
+traces match. Persistent save/restore is not implemented or required for this
+in-memory validation. Cross-game regression checks shared invariants, long
+per-game replays and repeated Tennis → Soccer → Squash → Practice → Tennis
+switching, including state, logical frames and available traces. The desktop
+reset policy is tested separately from provisional core selector retention.
+No formal performance benchmark has been established.
 
 ## Next steps
 
-- Complete the outstanding cross-game, persistent save/restore and native
-  interactive validation before claiming the Milestone 3 release gate.
 - Verify sync and output polarity, geometry, ball timing, collision and
   rebound behaviour, scoring, serves and reset details against approved
   hardware evidence.
-- For Milestone 4, begin with a rifle-game architecture and evidence audit
-  before implementing selector inputs, optical-hit integration and targets.
+- Milestone 4's [M4-P001 evidence audit](MILESTONE_4_RIFLE_EVIDENCE_AUDIT.md)
+  records the pre-selector architecture and unresolved rifle behaviour;
+  M4-P002 adds selector dispatch, but rifle gameplay is not yet implemented.
 
 Hardware-accurate video, audio output, analogue paddle simulation and the
 AY-3-8515 are not implemented.

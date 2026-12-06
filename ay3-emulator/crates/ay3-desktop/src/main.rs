@@ -925,6 +925,9 @@ mod tests {
                     assert_eq!(state.serve_target(), Some(PlayerSide::Right));
                     assert!(state.ball().is_none());
                 }
+                GameState::Rifle1(_) | GameState::Rifle2(_) => {
+                    panic!("unexpected rifle selection")
+                }
             }
             assert_eq!(viewer.left_paddle, left);
             assert_eq!(viewer.right_paddle, right);
@@ -935,6 +938,9 @@ mod tests {
                 GameState::Practice(state) => state.ball().is_some(),
                 GameState::Squash(state) => state.ball().is_some(),
                 GameState::Soccer(state) => state.ball().is_some(),
+                GameState::Rifle1(_) | GameState::Rifle2(_) => {
+                    panic!("unexpected rifle selection")
+                }
             });
         }
     }
@@ -957,6 +963,307 @@ mod tests {
             )
             .unwrap();
         assert_eq!(viewer.chip, before);
+    }
+
+    #[test]
+    fn repeated_switches_keep_games_isolated_and_replay_identically() {
+        use ay3_core::game::ball::{BallAngle, BallState, HorizontalDirection, VerticalDirection};
+        use ay3_core::game::EnabledPlayer;
+        use ay3_core::timing::RasterPosition;
+
+        fn configure(viewer: &mut Viewer) {
+            viewer
+                .apply_controls(
+                    HostControls {
+                        left_up: true,
+                        right_down: true,
+                        toggle_speed: true,
+                        toggle_size: true,
+                        toggle_angles: true,
+                        toggle_serve_mode: true,
+                        ..Default::default()
+                    },
+                    39_936,
+                )
+                .unwrap();
+        }
+
+        fn seed_game(viewer: &mut Viewer, mode: GameMode) {
+            for (side, score) in [(PlayerSide::Left, 6_u8), (PlayerSide::Right, 9_u8)] {
+                viewer
+                    .chip
+                    .set_score(side, ScoreValue::try_from(score).unwrap())
+                    .unwrap();
+            }
+            let (x, y) = if mode == GameMode::Squash {
+                let bat = viewer.chip.squash_state().bat(PlayerSide::Right).unwrap();
+                (105, bat.bounds().top + 5)
+            } else {
+                (60, 140)
+            };
+            let mut ball = BallState::new(
+                RasterPosition::new(ChipVariant::Ay38500, x, y).unwrap(),
+                HorizontalDirection::Right,
+                VerticalDirection::Down,
+                BallAngle::Degrees20,
+            );
+            ball.set_movement_counter(20_435).unwrap();
+            match mode {
+                GameMode::Tennis => viewer.chip.set_tennis_ball_state(ball),
+                GameMode::Soccer => viewer.chip.set_soccer_ball_state(ball),
+                GameMode::Squash => viewer.chip.set_squash_ball_state(ball),
+                GameMode::Practice => viewer.chip.set_practice_ball_state(ball),
+            }
+            .unwrap();
+            viewer.advance(60_000);
+            let scores = match viewer.chip.game_state().unwrap() {
+                GameState::Tennis(state) => (state.left_score(), state.right_score()),
+                GameState::Practice(state) => (state.score(), state.right_score()),
+                GameState::Squash(state) => (
+                    state.score(PlayerSide::Left),
+                    state.score(PlayerSide::Right),
+                ),
+                GameState::Soccer(state) => (
+                    state.score(PlayerSide::Left),
+                    state.score(PlayerSide::Right),
+                ),
+                GameState::Rifle1(_) | GameState::Rifle2(_) => {
+                    panic!("unexpected rifle selection")
+                }
+            };
+            assert_eq!((scores.0.get(), scores.1.get()), (6, 9), "{mode:?}");
+            if mode == GameMode::Squash {
+                assert_eq!(
+                    viewer.chip.squash_state().enabled_player(),
+                    Some(EnabledPlayer::Left)
+                );
+            }
+        }
+
+        fn assert_reset_game(viewer: &Viewer, mode: GameMode, ctx: &str) {
+            let zero = ScoreValue::ZERO;
+            match viewer.chip.game_state().unwrap() {
+                GameState::Tennis(state) => {
+                    assert_eq!(mode, GameMode::Tennis, "{ctx}");
+                    assert_eq!(
+                        (state.left_score(), state.right_score()),
+                        (zero, zero),
+                        "{ctx}"
+                    );
+                    assert_eq!(state.phase(), TennisPhase::WaitingForServe, "{ctx}");
+                    assert!(state.ball().is_none(), "{ctx}");
+                }
+                GameState::Practice(state) => {
+                    assert_eq!(mode, GameMode::Practice, "{ctx}");
+                    assert_eq!((state.score(), state.right_score()), (zero, zero), "{ctx}");
+                    assert_eq!(state.phase(), PracticePhase::WaitingForServe, "{ctx}");
+                    assert!(state.ball().is_none(), "{ctx}");
+                }
+                GameState::Squash(state) => {
+                    assert_eq!(mode, GameMode::Squash, "{ctx}");
+                    assert_eq!(
+                        (
+                            state.score(PlayerSide::Left),
+                            state.score(PlayerSide::Right)
+                        ),
+                        (zero, zero),
+                        "{ctx}"
+                    );
+                    assert_eq!(state.phase(), SquashPhase::WaitingForServe, "{ctx}");
+                    assert_eq!(state.enabled_player(), Some(EnabledPlayer::Right), "{ctx}");
+                    assert!(state.ball().is_none(), "{ctx}");
+                }
+                GameState::Soccer(state) => {
+                    assert_eq!(mode, GameMode::Soccer, "{ctx}");
+                    assert_eq!(
+                        (
+                            state.score(PlayerSide::Left),
+                            state.score(PlayerSide::Right)
+                        ),
+                        (zero, zero),
+                        "{ctx}"
+                    );
+                    assert_eq!(state.phase(), SoccerPhase::WaitingForServe, "{ctx}");
+                    assert_eq!(state.serve_target(), Some(PlayerSide::Right), "{ctx}");
+                    assert!(state.ball().is_none(), "{ctx}");
+                }
+                GameState::Rifle1(_) | GameState::Rifle2(_) => {
+                    panic!("unexpected rifle selection: {ctx}")
+                }
+            }
+        }
+
+        let mut first = Viewer::new(GameMode::Tennis).unwrap();
+        let mut second = Viewer::new(GameMode::Tennis).unwrap();
+        configure(&mut first);
+        configure(&mut second);
+        let modes = [
+            GameMode::Tennis,
+            GameMode::Soccer,
+            GameMode::Squash,
+            GameMode::Practice,
+            GameMode::Tennis,
+        ];
+        for cycle in 0..3 {
+            for pair in modes.windows(2) {
+                let (old, next) = (pair[0], pair[1]);
+                for viewer in [&mut first, &mut second] {
+                    assert_eq!(viewer.chip.game_selection(), old.selection());
+                    seed_game(viewer, old);
+                    let clock = viewer.chip.timing().master_clock();
+                    let paddles = viewer.chip.snapshot().paddle_inputs;
+                    viewer.switch_game(next).unwrap();
+                    let ctx = format!(
+                        "cycle {cycle}; {old:?} -> {next:?}; clock {}; raster {:?}; observations {:?}; state {:?}",
+                        viewer.chip.timing().master_clock(),
+                        viewer.chip.timing().raster_position(),
+                        viewer.chip.game_observations(),
+                        viewer.chip.game_state()
+                    );
+                    assert_eq!(viewer.chip.timing().master_clock(), clock, "{ctx}");
+                    assert_eq!(viewer.chip.snapshot().paddle_inputs, paddles, "{ctx}");
+                    assert_eq!(viewer.chip.game_selection(), next.selection(), "{ctx}");
+                    for mode in [
+                        GameMode::Tennis,
+                        GameMode::Soccer,
+                        GameMode::Squash,
+                        GameMode::Practice,
+                    ] {
+                        assert_eq!(
+                            viewer.chip.input_drive(mode.pin()),
+                            if mode == next {
+                                PinDrive::Low
+                            } else {
+                                PinDrive::Open
+                            },
+                            "{ctx}; selector {mode:?}"
+                        );
+                    }
+                    for pin in [
+                        DigitalInputPin::BallSpeed,
+                        DigitalInputPin::BatSize,
+                        DigitalInputPin::BallAngles,
+                    ] {
+                        assert_eq!(
+                            viewer.chip.input_drive(pin),
+                            PinDrive::Low,
+                            "{ctx}; config {pin:?}"
+                        );
+                    }
+                    assert_eq!(
+                        viewer.chip.input_drive(DigitalInputPin::ManualServe),
+                        PinDrive::Open,
+                        "{ctx}"
+                    );
+                    assert_eq!(
+                        viewer.chip.input_drive(DigitalInputPin::Reset),
+                        PinDrive::Open,
+                        "{ctx}"
+                    );
+                    assert_eq!(
+                        viewer.chip.tennis_state().geometry().is_some(),
+                        next == GameMode::Tennis,
+                        "{ctx}"
+                    );
+                    assert_eq!(
+                        viewer.chip.soccer_state().geometry().is_some(),
+                        next == GameMode::Soccer,
+                        "{ctx}"
+                    );
+                    assert_eq!(
+                        viewer.chip.squash_state().court().is_some(),
+                        next == GameMode::Squash,
+                        "{ctx}"
+                    );
+                    assert_eq!(
+                        viewer.chip.practice_state().court().is_some(),
+                        next == GameMode::Practice,
+                        "{ctx}"
+                    );
+                    let state = viewer.chip.snapshot();
+                    assert!(
+                        state.tennis_ball.is_none()
+                            && state.practice.ball().is_none()
+                            && state.squash.ball().is_none()
+                            && state.soccer.ball().is_none(),
+                        "{ctx}; old game ball remained"
+                    );
+                    let scores = [
+                        viewer.chip.tennis_state().left_score(),
+                        viewer.chip.tennis_state().right_score(),
+                        state.practice.score(),
+                        state.practice.right_score(),
+                        state.squash.score(PlayerSide::Left),
+                        state.squash.score(PlayerSide::Right),
+                        state.soccer.score(PlayerSide::Left),
+                        state.soccer.score(PlayerSide::Right),
+                    ];
+                    assert!(
+                        scores.iter().all(|score| *score == ScoreValue::ZERO),
+                        "{ctx}; stale scores {scores:?}"
+                    );
+                    assert_eq!(
+                        state.squash.enabled_player(),
+                        Some(EnabledPlayer::Right),
+                        "{ctx}; stale Squash turn"
+                    );
+                    assert_reset_game(viewer, next, &ctx);
+                    assert_eq!(viewer.chip.video_sample().ball, Some(false), "{ctx}");
+                    assert!(
+                        viewer
+                            .pixels
+                            .chunks_exact(4)
+                            .all(|pixel| pixel == [64, 64, 64, 255]),
+                        "{ctx}"
+                    );
+
+                    let reference_mode = if next == GameMode::Tennis {
+                        GameMode::Soccer
+                    } else {
+                        GameMode::Tennis
+                    };
+                    let mut reference = Viewer::new(reference_mode).unwrap();
+                    configure(&mut reference);
+                    seed_game(&mut reference, reference_mode);
+                    reference.switch_game(next).unwrap();
+                    let mut actual_frame_chip = viewer.chip.clone();
+                    let frame_clocks = u64::from(ChipVariant::Ay38500.clocks_per_frame());
+                    let offset = actual_frame_chip.timing().master_clock() % frame_clocks;
+                    actual_frame_chip.run_clocks((frame_clocks - offset) % frame_clocks);
+                    let actual_frame = LogicalFrame::capture(&mut actual_frame_chip).unwrap();
+                    let reference_offset = reference.chip.timing().master_clock() % frame_clocks;
+                    reference
+                        .chip
+                        .run_clocks((frame_clocks - reference_offset) % frame_clocks);
+                    let expected_frame = LogicalFrame::capture(&mut reference.chip).unwrap();
+                    if let Some((index, (actual, expected))) = actual_frame
+                        .samples()
+                        .iter()
+                        .zip(expected_frame.samples())
+                        .enumerate()
+                        .find(|(_, (actual, expected))| actual != expected)
+                    {
+                        panic!(
+                            "{ctx}; frame sample {index}: expected {expected:?}; actual {actual:?}"
+                        );
+                    }
+
+                    viewer.advance(1);
+                    assert!(
+                        viewer.chip.game_observations().is_empty(),
+                        "{ctx}; stale observation after next clock"
+                    );
+                }
+                assert_eq!(
+                    first.chip, second.chip,
+                    "cycle {cycle}; {old:?} -> {next:?}: machine replay"
+                );
+                assert_eq!(
+                    first.pixels, second.pixels,
+                    "cycle {cycle}; {old:?} -> {next:?}: viewer replay"
+                );
+            }
+        }
     }
 
     #[test]

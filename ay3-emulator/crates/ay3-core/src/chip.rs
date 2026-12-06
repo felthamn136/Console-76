@@ -11,8 +11,8 @@ use crate::game::practice::InvalidPracticeBat;
 use crate::game::soccer::{SoccerObjects, SoccerSide};
 use crate::game::squash::InvalidSquashBats;
 use crate::game::{
-    GameObservation, GameState, PracticeState, ResolvedGameSelection, SoccerState, SquashState,
-    TennisState,
+    GameObservation, GameState, PracticeState, ResolvedGameSelection, Rifle1State, Rifle2State,
+    SoccerState, SquashState, TennisState,
 };
 use crate::paddle::{NormalisedPaddle, PaddlePositionError};
 use crate::pins::{DigitalInputPin, OutputPin, PaddleInputPin, PinDrive, PinFunction, PinLevel};
@@ -52,6 +52,10 @@ pub struct RunResult {
 }
 
 /// An AY-3-8500 or AY-3-8500-1 game IC.
+///
+/// Cloning captures the in-memory chip state, including input drives, video
+/// generators and the trace sink. A captured clone can be restored by replacing
+/// the chip with it. Trace restoration follows the sink's `Clone` semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ay38500<S = NoTrace> {
     timing: TimingState,
@@ -62,6 +66,8 @@ pub struct Ay38500<S = NoTrace> {
     practice: PracticeState,
     squash: SquashState,
     soccer: SoccerState,
+    rifle1: Rifle1State,
+    rifle2: Rifle2State,
     game_observations: Vec<GameObservation>,
     manual_serve_action: PinLevel,
     left_paddle: Option<NormalisedPaddle>,
@@ -95,6 +101,8 @@ impl<S: TraceSink> Ay38500<S> {
             practice: PracticeState::new(),
             squash: SquashState::new(),
             soccer: SoccerState::new(),
+            rifle1: Rifle1State,
+            rifle2: Rifle2State,
             game_observations: Vec::new(),
             manual_serve_action: PinLevel::High,
             left_paddle: None,
@@ -155,13 +163,15 @@ impl<S: TraceSink> Ay38500<S> {
         SoccerSide::new(side, paddle, self.bat_size(), self.timing.variant())
     }
 
-    /// Resolves active-low pins 20 through 23 without changing their drives.
+    /// Resolves active-low pins 18 through 23 without changing their drives.
     pub fn game_selection(&self) -> ResolvedGameSelection {
         let pins = [
             DigitalInputPin::Tennis,
             DigitalInputPin::Soccer,
             DigitalInputPin::Squash,
             DigitalInputPin::Practice,
+            DigitalInputPin::RifleGame1,
+            DigitalInputPin::RifleGame2,
         ];
         let mask = pins.iter().enumerate().fold(0_u8, |mask, (bit, pin)| {
             mask | (u8::from(self.resolved_input(*pin) == PinLevel::Low) << bit)
@@ -172,6 +182,8 @@ impl<S: TraceSink> Ay38500<S> {
             2 => ResolvedGameSelection::Soccer,
             4 => ResolvedGameSelection::Squash,
             8 => ResolvedGameSelection::Practice,
+            16 => ResolvedGameSelection::Rifle1,
+            32 => ResolvedGameSelection::Rifle2,
             mask => ResolvedGameSelection::Invalid { mask },
         }
     }
@@ -183,6 +195,8 @@ impl<S: TraceSink> Ay38500<S> {
             ResolvedGameSelection::Soccer => Some(GameState::Soccer(&self.soccer)),
             ResolvedGameSelection::Squash => Some(GameState::Squash(&self.squash)),
             ResolvedGameSelection::Practice => Some(GameState::Practice(&self.practice)),
+            ResolvedGameSelection::Rifle1 => Some(GameState::Rifle1(&self.rifle1)),
+            ResolvedGameSelection::Rifle2 => Some(GameState::Rifle2(&self.rifle2)),
             ResolvedGameSelection::None | ResolvedGameSelection::Invalid { .. } => None,
         }
     }
@@ -620,7 +634,10 @@ impl<S: TraceSink> Ay38500<S> {
                 ResolvedGameSelection::Practice => self.practice.request_manual_serve(),
                 ResolvedGameSelection::Squash => self.squash.request_manual_serve(),
                 ResolvedGameSelection::Soccer => self.soccer.request_manual_serve(),
-                _ => {}
+                ResolvedGameSelection::Rifle1
+                | ResolvedGameSelection::Rifle2
+                | ResolvedGameSelection::None
+                | ResolvedGameSelection::Invalid { .. } => {}
             }
         }
         self.manual_serve_action = level;
@@ -760,7 +777,10 @@ impl<S: TraceSink> Ay38500<S> {
                             );
                         }
                     }
-                    _ => {}
+                    ResolvedGameSelection::Rifle1
+                    | ResolvedGameSelection::Rifle2
+                    | ResolvedGameSelection::None
+                    | ResolvedGameSelection::Invalid { .. } => {}
                 }
             }
             let position = self.timing.raster_position();
@@ -911,7 +931,10 @@ impl<S: TraceSink> Ay38500<S> {
                     }
                 }
             }
-            ResolvedGameSelection::None | ResolvedGameSelection::Invalid { .. } => {}
+            ResolvedGameSelection::Rifle1
+            | ResolvedGameSelection::Rifle2
+            | ResolvedGameSelection::None
+            | ResolvedGameSelection::Invalid { .. } => {}
         }
         let position = self.timing.raster_position();
         for &observation in &self.game_observations {

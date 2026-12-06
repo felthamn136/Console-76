@@ -22,7 +22,7 @@ pub struct CoreSnapshot {
     pub horizontal_counter: u8,
     pub vertical_counter: u16,
     pub frame_counter: u64,
-    /// Resolution of the four ball-game selector inputs.
+    /// Resolution of the six game selector inputs.
     pub game_selection: ResolvedGameSelection,
     /// Observations from the most recently completed clock, in occurrence order.
     pub game_observations: Vec<GameObservation>,

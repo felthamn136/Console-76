@@ -167,6 +167,46 @@ fn soccer_named_scripts_replay_on_both_variants() {
 }
 
 #[test]
+fn soccer_goalkeepers_intercept_without_goal_or_end_boundary_contact() {
+    for (name, kind, x, direction) in player_cases().into_iter().filter(|(_, kind, _, _)| {
+        matches!(
+            kind,
+            BallContact::LeftGoalkeeper | BallContact::RightGoalkeeper
+        )
+    }) {
+        let (contact, event) = hit(kind, BatSection::UpperInner);
+        for variant in [ChipVariant::Ay38500, ChipVariant::Ay38500_1] {
+            let mut script = scenario(
+                name,
+                ball(x, 40, direction, V::Down),
+                1,
+                vec![
+                    E::Contacts(vec![contact]),
+                    E::GameEvents(vec![event]),
+                    E::Scores(3, 4),
+                    E::HorizontalDirection(match direction {
+                        H::Left => H::Right,
+                        H::Right => H::Left,
+                    }),
+                    E::SoccerPhase(ay3_core::game::SoccerPhase::Playing),
+                    E::SoccerServeTarget(None),
+                ],
+            );
+            script.variant = variant;
+            script.initial_scores = (3, 4);
+            let first = run_soccer(&script).unwrap_or_else(|error| panic!("{error}"));
+            let second = run_soccer(&script).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(first, second, "{name} {variant:?}");
+            assert_eq!(
+                first.trace_sink().game_events(),
+                second.trace_sink().game_events(),
+                "{name} {variant:?}: traces"
+            );
+        }
+    }
+}
+
+#[test]
 fn soccer_player_edges_use_visible_ball_and_bat_rectangles() {
     for (name, kind, x, direction) in player_cases() {
         for (size, bottom) in [(PinDrive::Low, 49), (PinDrive::High, 63)] {

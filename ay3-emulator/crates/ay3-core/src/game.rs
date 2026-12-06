@@ -29,19 +29,30 @@ pub use practice::{PracticePhase, PracticeState};
 pub use soccer::{SoccerPhase, SoccerState};
 pub use squash::{EnabledPlayer, SquashPhase, SquashState};
 
-/// Resolution of the four active-low ball-game selector inputs.
+/// Resolution of the six active-low game selector inputs.
 ///
 /// In an invalid mask, bits 0 through 3 represent pins 20 through 23
-/// (Tennis, Soccer, Squash and Practice), respectively.
+/// (Tennis, Soccer, Squash and Practice), and bits 4 and 5 represent
+/// pins 18 and 19 (Rifle 1 and Rifle 2), respectively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedGameSelection {
     Tennis,
     Soccer,
     Squash,
     Practice,
+    Rifle1,
+    Rifle2,
     None,
     Invalid { mask: u8 },
 }
+
+/// Placeholder for Rifle Game 1; gameplay is not implemented.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rifle1State;
+
+/// Placeholder for Rifle Game 2; gameplay is not implemented.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rifle2State;
 
 /// A read-only view of the uniquely selected game's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +61,8 @@ pub enum GameState<'a> {
     Practice(&'a PracticeState),
     Squash(&'a SquashState),
     Soccer(&'a SoccerState),
+    Rifle1(&'a Rifle1State),
+    Rifle2(&'a Rifle2State),
 }
 
 /// Semantic surfaces and player elements a ball can contact.
