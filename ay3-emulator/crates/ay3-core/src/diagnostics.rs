@@ -1,7 +1,10 @@
 //! Owned diagnostic snapshots of the core.
 
 use crate::config::{ChipVariant, ClockProfile};
+use crate::game::ball::BallState;
+use crate::game::TennisPhase;
 use crate::pins::{DigitalInputPin, OutputPin, PinDrive, PinLevel};
+use crate::video::player::PlayerSide;
 
 /// A point-in-time view of available hardware state.
 ///
@@ -16,6 +19,15 @@ pub struct CoreSnapshot {
     pub horizontal_counter: u8,
     pub vertical_counter: u16,
     pub frame_counter: u64,
+    /// Game-controlled ball and its movement phases, if configured.
+    pub tennis_ball: Option<BallState>,
+    /// Current Tennis phase and the side targeted by the next serve.
+    pub tennis_phase: TennisPhase,
+    pub tennis_last_missed: Option<PlayerSide>,
+    pub tennis_serve_target: Option<PlayerSide>,
+    /// Functional serve-action level and any accepted, unprocessed edge.
+    pub manual_serve_action: PinLevel,
+    pub manual_serve_pending: bool,
     pub resolved_inputs: [(DigitalInputPin, PinLevel); DigitalInputPin::ALL.len()],
     /// `None` means the electrical drive is unavailable, not an open drive.
     pub output_pins: [(OutputPin, Option<PinDrive>); OutputPin::ALL.len()],

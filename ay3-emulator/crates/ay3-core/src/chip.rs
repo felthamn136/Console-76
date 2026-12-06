@@ -2,12 +2,16 @@
 
 use crate::config::{ChipVariant, ClockProfile};
 use crate::diagnostics::CoreSnapshot;
-use crate::pins::{DigitalInputPin, OutputPin, PinDrive, PinFunction, PinLevel};
-use crate::timing::TimingState;
+use crate::game::ball::BallState;
+use crate::game::geometry::{InvalidTennisGeometry, TennisGeometry};
+use crate::game::TennisState;
+use crate::paddle::{NormalisedPaddle, PaddlePositionError};
+use crate::pins::{DigitalInputPin, OutputPin, PaddleInputPin, PinDrive, PinFunction, PinLevel};
+use crate::timing::{InvalidRasterPosition, RasterPosition, TimingState};
 use crate::trace::{NoTrace, TraceEvent, TraceSink};
 use crate::video::ball::BallGenerator;
 use crate::video::field::FieldGenerator;
-use crate::video::player::{PlayerGenerator, PlayerSide};
+use crate::video::player::{BatSize, PlayerGenerator, PlayerSide};
 use crate::video::score::{ScoreGenerator, ScoreNotConfigured, ScoreValue};
 use crate::video::{VideoGenerators, VideoPin, VideoSample};
 
@@ -45,6 +49,10 @@ pub struct Ay38500<S = NoTrace> {
     clock_profile: Option<ClockProfile>,
     input_drives: [PinDrive; DigitalInputPin::ALL.len()],
     video: VideoGenerators,
+    tennis: TennisState,
+    manual_serve_action: PinLevel,
+    left_paddle: Option<NormalisedPaddle>,
+    right_paddle: Option<NormalisedPaddle>,
     trace_sink: S,
 }
 
@@ -70,6 +78,10 @@ impl<S: TraceSink> Ay38500<S> {
             clock_profile: None,
             input_drives: [PinDrive::Open; DigitalInputPin::ALL.len()],
             video: VideoGenerators::new(),
+            tennis: TennisState::new(),
+            manual_serve_action: PinLevel::High,
+            left_paddle: None,
+            right_paddle: None,
             trace_sink,
         }
     }
@@ -97,10 +109,16 @@ impl<S: TraceSink> Ay38500<S> {
         &self.timing
     }
 
+    /// Returns the Tennis state.
+    pub const fn tennis_state(&self) -> &TennisState {
+        &self.tennis
+    }
+
     /// Enables caller-supplied provisional field geometry at the current position.
     ///
     /// No default field positions or electrical output polarity are assumed.
     pub fn with_provisional_field(mut self, field: FieldGenerator) -> Self {
+        self.tennis.set_geometry(None);
         self.video
             .set_provisional_field(field, self.timing.raster_position());
         self
@@ -110,38 +128,146 @@ impl<S: TraceSink> Ay38500<S> {
     ///
     /// Player positions and electrical output polarity are not yet verified.
     pub fn with_provisional_player(mut self, side: PlayerSide, player: PlayerGenerator) -> Self {
+        self.tennis.set_geometry(None);
         self.video
             .set_provisional_player(side, player, self.timing.raster_position());
         self
+    }
+
+    /// Installs the same provisional field and bats for Tennis and video.
+    ///
+    /// Pin 13 selects the size of both bats. Existing functional paddle inputs
+    /// are reapplied; without an input the fixture position is kept if legal,
+    /// or clamped to the legal range. Replacing the field or a player with an
+    /// independent fixture clears the Tennis geometry. No clock, gameplay
+    /// transition, or collision is executed.
+    pub fn set_provisional_tennis_geometry(
+        &mut self,
+        mut geometry: TennisGeometry,
+    ) -> Result<(), InvalidTennisGeometry> {
+        if geometry.variant() != self.timing.variant() {
+            return Err(InvalidTennisGeometry::VariantMismatch);
+        }
+        geometry.set_bat_size(self.bat_size(), self.left_paddle, self.right_paddle);
+        let raster = self.timing.raster_position();
+        self.video
+            .set_provisional_field(geometry.field().clone(), raster);
+        for side in [PlayerSide::Left, PlayerSide::Right] {
+            self.video
+                .set_provisional_player(side, geometry.bat(side), raster);
+        }
+        self.tennis.set_geometry(Some(geometry));
+        self.video
+            .set_game_scores(self.tennis.left_score(), self.tennis.right_score(), raster);
+        Ok(())
+    }
+
+    /// Applies a functional paddle input to the selected Tennis bat.
+    ///
+    /// The bat is kept between the provisional boundary inner edges, with
+    /// nearest-line rounding (halfway values round downward on the screen).
+    /// This updates video at the current raster position without a clock; it
+    /// does not model voltage or RC timing on the corresponding physical pin.
+    pub fn set_paddle_position(
+        &mut self,
+        pin: PaddleInputPin,
+        position: NormalisedPaddle,
+    ) -> Result<(), PaddlePositionError> {
+        let side = match pin {
+            PaddleInputPin::LeftBat => PlayerSide::Left,
+            PaddleInputPin::RightBat => PlayerSide::Right,
+        };
+        let geometry = self
+            .tennis
+            .geometry_mut()
+            .ok_or(PaddlePositionError::GeometryNotConfigured)?;
+        let player = geometry.position_bat(side, position)?;
+        match pin {
+            PaddleInputPin::LeftBat => self.left_paddle = Some(position),
+            PaddleInputPin::RightBat => self.right_paddle = Some(position),
+        }
+        self.video
+            .set_provisional_player(side, player, self.timing.raster_position());
+        Ok(())
     }
 
     /// Enables a fixed ball at a caller-supplied provisional raster position.
     ///
     /// Ball position and electrical output polarity are not yet verified.
     pub fn with_provisional_ball(mut self, ball: BallGenerator) -> Self {
+        self.tennis.set_ball(None);
         self.video
             .set_provisional_ball(ball, self.timing.raster_position());
         self
+    }
+
+    /// Installs game-controlled ball state and updates video immediately.
+    ///
+    /// The origin is checked against this chip's raster, but not against the
+    /// provisional playable area. No clock is executed. After a point or while
+    /// waiting for serve, this explicitly resumes movement in `Playing`.
+    /// Installing an independent provisional ball clears the game ball state.
+    pub fn set_tennis_ball_state(&mut self, state: BallState) -> Result<(), InvalidRasterPosition> {
+        let position = state.position();
+        RasterPosition::new(self.timing.variant(), position.h_clock, position.v_line)?;
+        self.video.set_provisional_ball(
+            BallGenerator::from_state(state),
+            self.timing.raster_position(),
+        );
+        self.tennis.set_ball(Some(state));
+        Ok(())
     }
 
     /// Enables caller-supplied provisional score glyphs and positions.
     pub fn with_provisional_score(mut self, score: ScoreGenerator) -> Self {
         self.video
             .set_provisional_score(score, self.timing.raster_position());
+        if self.tennis.geometry().is_some() {
+            self.video.set_game_scores(
+                self.tennis.left_score(),
+                self.tennis.right_score(),
+                self.timing.raster_position(),
+            );
+        }
         self
     }
 
     /// Sets one score and updates the logical output at the current position.
     ///
-    /// Returns an error if no score generator is configured. This does not
-    /// execute a clock or implement automatic scoring.
+    /// Returns an error if no score generator is configured. With Tennis
+    /// geometry installed, this also sets the corresponding game score; a
+    /// value of 15 ends the game, and only reset clears game over.
     pub fn set_score(
         &mut self,
         side: PlayerSide,
         value: ScoreValue,
     ) -> Result<(), ScoreNotConfigured> {
         self.video
-            .set_score(side, value, self.timing.raster_position())
+            .set_score(side, value, self.timing.raster_position())?;
+        if self.tennis.geometry().is_some() {
+            self.tennis.set_score(side, value);
+        }
+        Ok(())
+    }
+
+    /// Drives the separate functional manual-serve action, not the pin 8 mode.
+    ///
+    /// Open and high are released; a high-to-low edge requests one serve only
+    /// while manual mode is selected and a point is awaiting a serve. Edges at
+    /// other times are discarded. A held low must be released before another
+    /// request. An accepted request is processed on the next master clock.
+    pub fn drive_manual_serve_action(&mut self, drive: PinDrive) {
+        let level = match drive {
+            PinDrive::Low => PinLevel::Low,
+            PinDrive::High | PinDrive::Open => PinLevel::High,
+        };
+        if self.manual_serve_action == PinLevel::High
+            && level == PinLevel::Low
+            && self.resolved_input(DigitalInputPin::ManualServe) == PinLevel::High
+        {
+            self.tennis.request_manual_serve();
+        }
+        self.manual_serve_action = level;
     }
 
     /// Returns the logical video signals at the current raster position.
@@ -161,6 +287,12 @@ impl<S: TraceSink> Ay38500<S> {
             horizontal_counter: position.horizontal_clock(),
             vertical_counter: position.vertical_line(),
             frame_counter: self.timing.frame_counter(),
+            tennis_ball: self.tennis.ball().copied(),
+            tennis_phase: self.tennis.phase(),
+            tennis_last_missed: self.tennis.last_missed(),
+            tennis_serve_target: self.tennis.serve_target(),
+            manual_serve_action: self.manual_serve_action,
+            manual_serve_pending: self.tennis.manual_serve_pending(),
             resolved_inputs: DigitalInputPin::ALL.map(|pin| (pin, self.resolved_input(pin))),
             output_pins: OutputPin::ALL.map(|pin| {
                 let drive = match pin {
@@ -178,11 +310,33 @@ impl<S: TraceSink> Ay38500<S> {
     /// Sets the externally applied drive on an ordinary digital control input.
     ///
     /// The clock and paddle RC inputs are not controlled through this method.
+    /// A Bat Size level change updates configured Tennis bats immediately.
+    /// Ball Speed changes retain the current movement phase.
+    /// Ball Angles changes apply on the next bat hit.
+    /// Pin 8 selects automatic (low) or manual (open/high) serving.
+    /// A falling edge on pin 25 resets Tennis once per low pulse.
     pub fn drive(&mut self, pin: DigitalInputPin, drive: PinDrive) {
         let previous_state = self.resolved_input(pin);
         self.input_drives[pin.index()] = drive;
         let new_state = self.resolved_input(pin);
         if previous_state != new_state {
+            if pin == DigitalInputPin::BatSize {
+                self.update_tennis_bat_size();
+            }
+            if pin == DigitalInputPin::Reset && new_state == PinLevel::Low {
+                let had_game_ball = self.tennis.ball().is_some();
+                self.tennis.reset_for_new_game();
+                if had_game_ball {
+                    self.video.clear_game_ball();
+                }
+                if self.tennis.geometry().is_some() {
+                    self.video.set_game_scores(
+                        self.tennis.left_score(),
+                        self.tennis.right_score(),
+                        self.timing.raster_position(),
+                    );
+                }
+            }
             let position = self.timing.raster_position();
             self.trace_sink.record(TraceEvent {
                 master_clock: self.timing.master_clock(),
@@ -192,6 +346,25 @@ impl<S: TraceSink> Ay38500<S> {
                 previous_state,
                 new_state,
             });
+        }
+    }
+
+    fn bat_size(&self) -> BatSize {
+        match self.resolved_input(DigitalInputPin::BatSize) {
+            PinLevel::Low => BatSize::Small,
+            PinLevel::High => BatSize::Large,
+        }
+    }
+
+    fn update_tennis_bat_size(&mut self) {
+        let size = self.bat_size();
+        if let Some(geometry) = self.tennis.geometry_mut() {
+            geometry.set_bat_size(size, self.left_paddle, self.right_paddle);
+            let raster = self.timing.raster_position();
+            for side in [PlayerSide::Left, PlayerSide::Right] {
+                self.video
+                    .set_provisional_player(side, geometry.bat(side), raster);
+            }
         }
     }
 
@@ -226,7 +399,24 @@ impl<S: TraceSink> Ay38500<S> {
     /// overflow.
     pub fn clock(&mut self) -> ClockResult {
         let (line_completed, frame_completed) = self.timing.advance();
-        let outputs_changed = self.video.clock(self.timing.raster_position());
+        let fast = self.resolved_input(DigitalInputPin::BallSpeed) == PinLevel::Low;
+        let four_angles = self.resolved_input(DigitalInputPin::BallAngles) == PinLevel::Low;
+        let automatic_serve = self.resolved_input(DigitalInputPin::ManualServe) == PinLevel::Low;
+        let mut outputs_changed = false;
+        if let Some((ball, scored)) =
+            self.tennis
+                .clock_ball(self.timing.variant(), fast, four_angles, automatic_serve)
+        {
+            self.video.update_ball(BallGenerator::from_state(ball));
+            if scored {
+                outputs_changed |= self.video.set_game_scores(
+                    self.tennis.left_score(),
+                    self.tennis.right_score(),
+                    self.timing.raster_position(),
+                );
+            }
+        }
+        outputs_changed |= self.video.clock(self.timing.raster_position());
         ClockResult {
             line_completed,
             frame_completed,

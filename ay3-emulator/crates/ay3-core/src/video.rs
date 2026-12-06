@@ -7,7 +7,7 @@ use field::FieldGenerator;
 use player::{PlayerGenerator, PlayerSide};
 use score::{ScoreGenerator, ScoreNotConfigured, ScoreValue};
 
-/// Static ball geometry generator.
+/// Ball signal generator.
 pub mod ball;
 
 /// Static field geometry generator.
@@ -146,6 +146,21 @@ impl VideoGenerators {
         Ok(())
     }
 
+    pub(crate) fn set_game_scores(
+        &mut self,
+        left: ScoreValue,
+        right: ScoreValue,
+        raster: RasterPosition,
+    ) -> bool {
+        if let Some(score) = &mut self.score {
+            score.set_score(PlayerSide::Left, left);
+            score.set_score(PlayerSide::Right, right);
+            self.update_score_and_field(raster)
+        } else {
+            false
+        }
+    }
+
     fn update_score_and_field(&mut self, raster: RasterPosition) -> bool {
         let field = self.field.as_ref().map(|field| field.output(raster));
         let score = self.score.as_ref().map(|score| score.output(raster));
@@ -181,6 +196,15 @@ impl VideoGenerators {
         let active = ball.output(raster);
         self.ball_geometry = Some(ball);
         self.ball.set_active(active);
+    }
+
+    pub(crate) fn update_ball(&mut self, ball: BallGenerator) {
+        self.ball_geometry = Some(ball);
+    }
+
+    pub(crate) fn clear_game_ball(&mut self) {
+        self.ball_geometry = None;
+        self.ball.set_active(false);
     }
 
     pub(crate) fn clock(&mut self, raster: RasterPosition) -> bool {

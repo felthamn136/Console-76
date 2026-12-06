@@ -4,12 +4,13 @@
 //! are not verified hardware positions.
 
 use super::geometry::{RasterPoint, RasterRect, BALL_SIZE};
+use crate::game::ball::BallState;
 use crate::timing::RasterPosition;
 
 /// A fixed ball at a caller-supplied provisional raster position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BallGenerator {
-    bounds: RasterRect,
+    state: BallState,
 }
 
 impl BallGenerator {
@@ -18,17 +19,25 @@ impl BallGenerator {
     /// Portions outside the device's raster are not visible and do not wrap.
     pub const fn new_provisional(position: RasterPoint) -> Self {
         Self {
-            bounds: RasterRect {
-                left: position.h_clock,
-                top: position.v_line,
-                width_clocks: BALL_SIZE.width_clocks,
-                height_lines: BALL_SIZE.height_lines,
-            },
+            state: BallState::provisional_fixture(position),
         }
+    }
+
+    /// Creates a generator from game-controlled ball state.
+    pub const fn from_state(state: BallState) -> Self {
+        Self { state }
     }
 
     /// Returns whether the ball is active at this raster position.
     pub fn output(&self, raster: RasterPosition) -> bool {
-        self.bounds.contains(raster)
+        let position = self.state.position();
+        self.state.visible()
+            && RasterRect {
+                left: position.h_clock,
+                top: position.v_line,
+                width_clocks: BALL_SIZE.width_clocks,
+                height_lines: BALL_SIZE.height_lines,
+            }
+            .contains(raster)
     }
 }

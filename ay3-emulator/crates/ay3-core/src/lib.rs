@@ -11,6 +11,12 @@ pub mod config;
 /// Read-only hardware diagnostics.
 pub mod diagnostics;
 
+/// Tennis gameplay state.
+pub mod game;
+
+/// Functional paddle positioning, separate from electrical RC inputs.
+pub mod paddle;
+
 /// Chip input and output pins.
 pub mod pins;
 

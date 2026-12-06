@@ -1,7 +1,9 @@
 use ay3_core::chip::Ay38500;
 use ay3_core::config::ChipVariant;
+use ay3_core::game::ball::{BallAngle, BallState, HorizontalDirection, VerticalDirection};
+use ay3_core::game::TennisState;
 use ay3_core::pins::OutputPin;
-use ay3_core::timing::RasterPosition;
+use ay3_core::timing::{InvalidRasterPosition, RasterPosition};
 use ay3_core::video::ball::BallGenerator;
 use ay3_core::video::field::FieldGenerator;
 use ay3_core::video::geometry::{RasterPoint, RasterRect};
@@ -135,4 +137,153 @@ fn ball_stays_fixed_over_multiple_frames() {
             assert_eq!(chip.video_sample().ball, Some(true));
         }
     }
+}
+
+#[test]
+fn ball_state_construction_and_explicit_changes_are_deterministic() {
+    let variant = ChipVariant::Ay38500_1;
+    let initial = BallState::new(
+        position(variant, 32, 10),
+        HorizontalDirection::Right,
+        VerticalDirection::Up,
+        BallAngle::Degrees20,
+    );
+    assert_eq!(
+        initial.position(),
+        RasterPoint {
+            h_clock: 32,
+            v_line: 10,
+        }
+    );
+    assert_eq!(initial.horizontal_direction(), HorizontalDirection::Right);
+    assert_eq!(initial.vertical_direction(), VerticalDirection::Up);
+    assert_eq!(initial.angle(), BallAngle::Degrees20);
+    assert_eq!(initial.movement_counter(), 0);
+    assert!(initial.visible());
+
+    let change = |state: &mut BallState| {
+        state.set_position(position(variant, 44, 80));
+        state.set_horizontal_direction(HorizontalDirection::Left);
+        state.set_vertical_direction(VerticalDirection::Down);
+        state.set_angle(BallAngle::Degrees40);
+        state.set_movement_counter(17).unwrap();
+        state.set_visible(false);
+    };
+    let mut first = initial;
+    let mut second = initial;
+    change(&mut first);
+    change(&mut second);
+    assert_eq!(first, second);
+    assert_ne!(first, initial);
+    assert_eq!(
+        first.position(),
+        RasterPoint {
+            h_clock: 44,
+            v_line: 80
+        }
+    );
+    assert_eq!(first.horizontal_direction(), HorizontalDirection::Left);
+    assert_eq!(first.vertical_direction(), VerticalDirection::Down);
+    assert_eq!(first.angle(), BallAngle::Degrees40);
+    assert_eq!(first.movement_counter(), 17);
+    assert!(!first.visible());
+}
+
+#[test]
+fn game_ball_video_follows_current_state() {
+    for variant in [ChipVariant::Ay38500, ChipVariant::Ay38500_1] {
+        let mut chip = Ay38500::new(variant);
+        assert_eq!(chip.tennis_state(), &TennisState::new());
+        assert_eq!(chip.video_sample().ball, None);
+        let mut state = BallState::new(
+            position(variant, 0, 0),
+            HorizontalDirection::Left,
+            VerticalDirection::Down,
+            BallAngle::Degrees40,
+        );
+        chip.set_tennis_ball_state(state).unwrap();
+        assert_eq!(chip.tennis_state().ball(), Some(&state));
+        assert_eq!(chip.video_sample().ball, Some(true));
+        let before = *chip.timing();
+        state.set_visible(false);
+        chip.set_tennis_ball_state(state).unwrap();
+        assert_eq!(chip.video_sample().ball, Some(false));
+        assert_eq!(*chip.timing(), before);
+        state.set_position(position(variant, 32, 10));
+        state.set_visible(true);
+        state.set_movement_counter(123).unwrap();
+        chip.set_tennis_ball_state(state).unwrap();
+        assert_eq!(chip.video_sample().ball, Some(false));
+
+        let mut active_count = 0;
+        for _ in 0..variant.clocks_per_frame() {
+            let raster = chip.timing().raster_position();
+            let active = chip.video_sample().ball;
+            let current = *chip.tennis_state().ball().unwrap();
+            let origin = current.position();
+            let expected = (u16::from(origin.h_clock)..u16::from(origin.h_clock) + 2)
+                .contains(&u16::from(raster.horizontal_clock()))
+                && (origin.v_line..origin.v_line + 5).contains(&raster.vertical_line());
+            assert_eq!(active, Some(expected));
+            assert_eq!(
+                active,
+                Some(BallGenerator::from_state(current).output(raster))
+            );
+            active_count += u16::from(active == Some(true));
+            chip.clock();
+        }
+        assert_eq!(active_count, 10);
+        assert_ne!(chip.tennis_state().ball(), Some(&state));
+
+        let mut reset = chip.tennis_state().clone();
+        reset.reset();
+        assert!(reset.ball().is_none());
+        chip = chip.with_provisional_ball(provisional_ball(0, 0));
+        assert!(chip.tennis_state().ball().is_none());
+        assert_eq!(chip.video_sample().ball, Some(true));
+    }
+}
+
+#[test]
+fn ball_origin_validation_and_edge_clipping_follow_chip_variant() {
+    assert_eq!(
+        RasterPosition::new(ChipVariant::Ay38500, 128, 0),
+        Err(InvalidRasterPosition::HorizontalClock(128))
+    );
+    assert_eq!(
+        RasterPosition::new(ChipVariant::Ay38500_1, 0, 262),
+        Err(InvalidRasterPosition::VerticalLine {
+            variant: ChipVariant::Ay38500_1,
+            vertical_line: 262,
+        })
+    );
+
+    let mut chip = Ay38500::new(ChipVariant::Ay38500_1);
+    let edge = BallState::new(
+        position(ChipVariant::Ay38500_1, 127, 261),
+        HorizontalDirection::Right,
+        VerticalDirection::Down,
+        BallAngle::Degrees20,
+    );
+    chip.set_tennis_ball_state(edge).unwrap();
+    chip.run_clocks(261 * 128 + 127);
+    assert_eq!(chip.video_sample().ball, Some(true));
+    chip.clock();
+    assert_eq!(chip.video_sample().ball, Some(false));
+
+    let wrong_variant = BallState::new(
+        position(ChipVariant::Ay38500, 1, 300),
+        HorizontalDirection::Right,
+        VerticalDirection::Down,
+        BallAngle::Degrees20,
+    );
+    let before = chip.clone();
+    assert_eq!(
+        chip.set_tennis_ball_state(wrong_variant),
+        Err(InvalidRasterPosition::VerticalLine {
+            variant: ChipVariant::Ay38500_1,
+            vertical_line: 300,
+        })
+    );
+    assert_eq!(chip, before);
 }

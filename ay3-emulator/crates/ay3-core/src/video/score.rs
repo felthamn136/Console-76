@@ -13,9 +13,16 @@ use core::fmt;
 pub struct ScoreValue(u8);
 
 impl ScoreValue {
+    /// A score of zero.
+    pub const ZERO: Self = Self(0);
+
     /// Returns the score as an integer.
     pub const fn get(self) -> u8 {
         self.0
+    }
+
+    pub(crate) fn increment_saturating(&mut self) {
+        self.0 = self.0.saturating_add(1).min(15);
     }
 }
 

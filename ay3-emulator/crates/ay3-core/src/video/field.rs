@@ -18,6 +18,11 @@ impl FieldGenerator {
         Self { elements }
     }
 
+    /// Returns the rectangles used to generate the field signal.
+    pub fn elements(&self) -> &[RasterRect] {
+        &self.elements
+    }
+
     /// Returns whether any field element is active at this raster position.
     pub fn output(&self, raster: RasterPosition) -> bool {
         self.elements.iter().any(|element| element.contains(raster))
